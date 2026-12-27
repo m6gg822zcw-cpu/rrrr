@@ -8,10 +8,23 @@ import tempfile
 import time
 import urllib.parse
 
-from update_models import package
+import json
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT/"server"))
+import deploy
+
 
 def main():
-    _, _, location = package()
+    # Load the current route directly. The archived model patch and its
+    # manifest describe 3.2.4 and must not be applied to a 3.3.0 checkout.
+    template = (ROOT/"site"/deploy.EDGE_TEMPLATE).read_bytes()
+    location = deploy.model_rule(template)
+    legacy = json.loads((ROOT/"manifest.json").read_bytes())[deploy.EDGE_TEMPLATE]
+    if (location != deploy.NEW_MODELS or deploy.digest(template) != legacy["new"]
+            or deploy.digest(template.replace(location, deploy.OLD_MODELS)) != legacy["old"]):
+        raise RuntimeError("Unexpected changes to the pinned Nginx template")
     nginx = shutil.which("nginx") or "/usr/sbin/nginx"
     with tempfile.TemporaryDirectory() as tmp:
         with socket.socket() as s:

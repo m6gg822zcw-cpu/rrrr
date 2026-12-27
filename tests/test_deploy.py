@@ -18,10 +18,10 @@ sys.path.insert(0, str(SHIP / "server"))
 import deploy as d
 
 
-def archive(entries=None, *, version="3.2.4", edits=None, mutate=None):
+def archive(entries=None, *, version="3.3.0", edits=None, mutate=None):
     if entries is None:
         files={name:(SHIP/"site"/name).read_bytes() for name in sorted(d.SITE_FILES)}
-        files["operations.py"]=files["operations.py"].replace(b'release="3.2.4"',b'release="'+version.encode()+b'"')
+        files["operations.py"]=files["operations.py"].replace(b'release="3.3.0"',b'release="'+version.encode()+b'"')
         files.update(edits or {})
         files[d.PACKAGE_MANIFEST]=d.encode({"format":"yundu-site-v1","version":version,"files":d.hash_map(files)})
         if mutate:
@@ -125,6 +125,8 @@ class Deploy(unittest.TestCase):
             archive(mutate=lambda files:files.update({"web/app.js":b"tampered"})),
             archive(mutate=lambda files:files.update({d.PACKAGE_MANIFEST:b'{"format":"v1","format":"v2"}'})),
             archive(version="3.2.3"),
+            archive(version="3.2.4"),  # Current sources cannot claim the old release number.
+            archive(edits={"web/app.js": b"changed after release"}),
             archive(version="3.2.5",edits={"operations.py":b'release="3.2.6"'}),
             archive(version="3.2.5",edits={"manage.py":b"# changed installer"}),
             archive(version="3.2.5",edits={"Dockerfile":b"# changed image"}),
@@ -256,16 +258,48 @@ class Deploy(unittest.TestCase):
         self.assertEqual(d.code(self.site),old)
         self.assertEqual((self.site/"private/tavo").read_text(),"private_value")
 
-    def test_model_release_matches_manifest_and_gateway_rules(self):
-        actual=d.hash_map(d.code(SHIP/"site"))
-        self.assertEqual(d.fingerprint(actual),d.SITE_324)
-        manifest=json.loads((SHIP/"manifest.json").read_bytes())
-        for name,values in manifest.items():
-            self.assertEqual(d.digest((SHIP/"site"/name).read_bytes()),values["new"])
-            if name in actual:
-                actual[name]=values["old"]
-        self.assertEqual(d.fingerprint(actual),d.SITE_323)
-        self.assertEqual(d.model_rule((SHIP/"site"/d.EDGE_TEMPLATE).read_bytes()),d.NEW_MODELS)
+    def test_independent_package_and_retained_release_fingerprints(self):
+        # The old standalone 3.2.3 -> 3.2.4 installer contains exactly eight
+        # files. Reconstruct BOTH old application fingerprints from its manifest
+        # and these historical, unchanged entries. Never use today's sources
+        # to "update" that installer or assume they still match 3.2.4.
+        unchanged = {
+            "account_routes.py": "7bd66e14768152f4fd618624cf8a6cef75e676d1ec7d4ceed596f5097c86639a",
+            "egress.py": "6b6271a91ab0bb41980c9331e03cc55215764be83fe9b40c6294a48342dd5c1b",
+            "inspector.py": "2bed9948d2bc62661a7e950e8edd62f0754c92909cd8f247fd91f819a9fee979",
+            "monitor.py": "f705d18acce945dfa49d4245172929004d4e87c66c7616395dd11937199c7446",
+            "netcheck.py": "1f54ab1a1b83a45fcadf7b922bb0801aad2b9b140aaba41dc6fea9cb8b3fea3a",
+            "network_setup.py": "710af8962bce2d632af81e99094b626225fea306d2f91eb9f7b1090de4a1cf86",
+            "proxy_transport.py": "94c59de70cfc6c5000658afbfeb988c19cc041174a522382a0906d24738da38a",
+            "route_lock.py": "c112b06746ff17d653670442ab4cdf113c813e95aec789df412906fe4855e1f5",
+            "studio_admin.py": "f4c09c2079b9457071358a886423306939874acb5a1dd3092a40bf00c7c20921",
+            "vitals.py": "db4ee02f1c9cfd52bbb16f4e1aad2f16529eb206723e130bbba21ef7ad67ba69",
+            "web/app.webmanifest": "48319f50d4e433b940f79e77f72cfed8f6f3c40daa3d23ccbb102aa4b5b20a38",
+            "web/boot.js": "e3da87d28c9243d9dc90eb268a4e86ee70a5a868332d2bd0f54a2c00396fda5e",
+            "web/egress.css": "ccee99b3c8852e125c21de01636934e3e44fcd2fc903c49f87db98d1baea1fea",
+            "web/egress.js": "5449ae4cac0271d79c1219ae54a91194b1179d99e2d7d939d6712996195edd4d",
+            "web/icon.png": "97760f5fa3d8767f951790187182cec8c8abf811654b47ab448ef352653687d0",
+            "web/icon.svg": "f650cc73e955627fd2bf24ed4a63752b44188b768ed8549f11c2587bf6a156ba",
+            "web/moon.png": "95308f1c8fa3513f803745d802e3cca2ef6b379b94c334670b06dc9c75ec4eb3",
+            "web/moon.webp": "c45a4fa13d23dd71e2c8dc3117b86d616147602a17ae6b154166848a43e45b3d",
+            "web/tide.svg": "57a7745dbc558a6038971d2eb960d3dbbe016dfa8747cdb48f3ca4dc9b5ef62a",
+            "web/viewer.css": "08138d6c6e74217e1a050a2cd54f8ee6cee35fbe5e9cd8ca5028fecc8d2bb99e",
+            "web/viewer.js": "c9c5f910c36bc94bec7b1cd7b229b1586ad6b1346097f243adf4fffe8572c488",
+        }
+        manifest = json.loads((SHIP/"manifest.json").read_bytes())
+        self.assertEqual(len(manifest), 8)
+        self.assertEqual(set(manifest) - {d.EDGE_TEMPLATE}, d.APP - set(unchanged))
+        self.assertEqual(set(manifest) - d.APP, {d.EDGE_TEMPLATE})
+        for key, expected in (("old", d.SITE_323), ("new", d.SITE_324)):
+            release = unchanged | {n: row[key] for n, row in manifest.items() if n in d.APP}
+            self.assertEqual(d.fingerprint(release), expected)
+            self.assertTrue(d.known_release(self.base/"no-receipt", release))
+        current = d.code(SHIP/"site")
+        self.assertEqual(d.site_version(current["operations.py"]), (3, 3, 0))
+        self.assertEqual(d.fingerprint(d.hash_map(current)), d.SITE_330)
+        self.assertTrue(d.known_release(self.base/"no-receipt", d.hash_map(current)))
+        self.assertNotEqual(d.SITE_324, d.SITE_330)
+        self.assertEqual(d.model_rule((SHIP/"site"/d.EDGE_TEMPLATE).read_bytes()), d.NEW_MODELS)
 
     def legacy(self):
         self.mock_site()
@@ -361,11 +395,11 @@ class Deploy(unittest.TestCase):
             data=archive(version=version)
             d.change(self.site,dict(action="upgrade",sha256=d.digest(data)),data)
         with patch.object(d,"verify"), patch.object(d,"dc"):
-            install("3.2.4")
             install("3.3.0")
+            install("3.3.1")
             self.assertEqual(d.code(self.site),d.code(d.WORK))
             with self.assertRaisesRegex(d.Fault,"禁止降级"):
-                install("3.2.4")
+                install("3.3.0")
             draft=d.WORK/"operations.py"
             draft.write_text("# local unpublished change")
             install("3.4.0")
@@ -373,7 +407,7 @@ class Deploy(unittest.TestCase):
             with self.assertRaisesRegex(d.Fault,"先合并"):
                 d.change(self.site,dict(action="publish"),None)
             d.change(self.site,dict(action="rollback"),None)
-            self.assertEqual(d.site_version((self.site/"operations.py").read_bytes()),(3,3,0))
+            self.assertEqual(d.site_version((self.site/"operations.py").read_bytes()),(3,3,1))
             self.assertEqual(draft.read_text(),"# local unpublished change")
             install("3.4.0")
             self.assertEqual(draft.read_text(),"# local unpublished change")

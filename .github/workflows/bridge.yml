@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths: ['server/**','site/**','tests/**','scripts/update_models.py','scripts/check_models_edge.py','manifest.json','scripts/smoke.py','scripts/package_site.py','.github/workflows/bridge.yml']
+    paths: ['server/**','site/**','tests/**','scripts/update_models.py','scripts/check_models_edge.py','manifest.json','scripts/smoke.py','scripts/package_site.py','scripts/upgrade_site.py','scripts/check_web.py','.github/workflows/bridge.yml']
 permissions:
   contents: read
 jobs:
@@ -23,7 +23,7 @@ jobs:
         run: |
           python3 -B scripts/package_site.py out-site
           python3 -B -c "import sys,pathlib; sys.path.insert(0,'server'); import deploy; p=next(pathlib.Path('out-site').glob('*.tar.gz')); data=p.read_bytes(); assert deploy.package_files(data,deploy.digest(data))"
-      - name: Check model upgrade manifest and encoded model routes
+      - name: Check current model routes and verify legacy manifest remains pinned
         run: |
           test -x /usr/sbin/nginx || (sudo apt-get update && sudo apt-get install -y nginx-light)
           python3 -B scripts/check_models_edge.py
@@ -31,3 +31,25 @@ jobs:
         run: |
           command -v bwrap || (sudo apt-get update && sudo apt-get install -y bubblewrap)
           /usr/bin/python3 -I -B scripts/smoke.py
+
+  browser:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 7
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python3 -m pip install --disable-pip-version-check -r site/requirements.txt playwright
+      - name: Exercise management UI against isolated ASGI test site
+        run: python3 -B scripts/check_web.py
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: console-checks
+          path: |
+            modal*.png
+            web*.png
+          retention-days: 1

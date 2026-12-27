@@ -6,10 +6,12 @@ import CryptoKit
 struct SitePackage: Sendable {
     static let maximum = 64_000_000
     static let trusted324 = "a648b8471b4acb9347babb156227968cd22d1ad15cb4beb69dcf20de3b126f08"
+    static let trusted330 = "29cade0de5870cef6e7a8588d495bac7359e292f1ac9c480dfe3feba93fb2ad7"
     let name: String
     let bytes: Data
     let digest: String
-    var known: Bool { digest == Self.trusted324 }
+    var known: Bool { digest == Self.trusted324 || digest == Self.trusted330 }
+    var release: String { digest == Self.trusted330 ? "3.3.0" : "3.2.4" }
 
     func matches(_ source: String) -> Bool {
         known || source.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == digest

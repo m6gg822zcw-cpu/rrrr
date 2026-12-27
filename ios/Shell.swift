@@ -32,6 +32,9 @@ struct Console:View {
                 ZStack {
                     if hub.tab==0 { Home() }
                     if hub.tab==4 { More() }
+                    if let target=hub.web, (hub.tab==1 || hub.tab==3), !hub.locked {
+                        EmbeddedConsole(target:target).id(target.server.id)
+                    }
                     if hub.tab==2 || visitedCodex {
                         Workbench().id(hub.selected).opacity(hub.tab==2 ? 1:0)
                             .allowsHitTesting(hub.tab==2 && !hub.locked).accessibilityHidden(hub.tab != 2 || hub.locked)
@@ -60,10 +63,6 @@ struct Console:View {
         .sheet(isPresented:$hub.showList) { ServerList().overlay { Color.ink.ignoresSafeArea().opacity(covered ? 1 : 0).allowsHitTesting(covered) } }
         .sheet(isPresented:$hub.showEditor) { ServerEditor(initial:hub.editor).id(hub.editor?.id).overlay { Color.ink.ignoresSafeArea().opacity(covered ? 1 : 0).allowsHitTesting(covered) } }
         .sheet(isPresented:$hub.showDeploy) { DeployPage().overlay { Color.ink.ignoresSafeArea().opacity(covered ? 1 : 0).allowsHitTesting(covered) } }
-        .fullScreenCover(item:$hub.web) { dest in
-            WebConsole(serverID:dest.server.id,origin:dest.server.base,destination:dest.tab) { hub.web=nil }
-                .overlay { Color.ink.ignoresSafeArea().opacity(covered || hub.locked ? 1 : 0).allowsHitTesting(covered || hub.locked) }
-        }
         .task {
             if !reduce { try? await Task.sleep(for:.milliseconds(860)) }
             withAnimation(.easeOut(duration:0.25)) { intro=false }
@@ -121,6 +120,7 @@ struct Console:View {
             try FileManager.default.createDirectory(at:path.deletingLastPathComponent(),withIntermediateDirectories:true)
             try mark("launching")
             try await SitePackage.checkImport()
+            try await ConsoleAccess.checkSession()
             var timer = GrantCountdown()
             let start = ContinuousClock.now
             timer.restart(at: start)
@@ -165,15 +165,16 @@ struct Console:View {
 }
 struct BottomBar:View {
     @EnvironmentObject var hub:Hub
-    let labels=["概览","账号","Codex","密钥","我的"]
-    let icons=["square.grid.2x2","person.2","chevron.left.forwardslash.chevron.right","key","person.crop.circle"]
+    let labels=["概览","管理","Codex","密钥","我的"]
+    let icons=["square.grid.2x2","rectangle.inset.filled.and.person.filled","chevron.left.forwardslash.chevron.right","key","person.crop.circle"]
     var body:some View {
         HStack(spacing:0) {
             ForEach(0..<5,id:\.self) { i in
                 let selected=hub.tab==i
                 Button {
-                    if i==1 || i==3 { hub.open(i==1 ? 1:8) }
-                    else { hub.tab=i }
+                    if i==1 || i==3 {
+                        if hub.tab != i { hub.open(i==1 ? 0:8) }
+                    } else { hub.web=nil; hub.tab=i }
                 } label: {
                     VStack(spacing:4) {
                         ZStack {
@@ -223,7 +224,7 @@ struct Home:View {
                                 }.accessibilityLabel("添加服务器或刷新状态")
                             }
                             Spacer()
-                            Text("Y U N D U    ✦    4 . 3 . 0").font(.system(size:11,weight:.semibold)).foregroundStyle(Color.cream)
+                            Text("Y U N D U    ✦    4 . 4 . 0").font(.system(size:11,weight:.semibold)).foregroundStyle(Color.cream)
                             Text("云渡").font(.system(size:47,weight:.semibold,design:.serif)).tracking(6).shadow(radius:12)
                             HStack(spacing:8) {
                                 Circle().fill(hub.active==nil ? Color.dusk:hub.issue != nil ? .orange:hub.ready ? .mint:.cream).frame(width:7,height:7)
@@ -282,7 +283,11 @@ struct Home:View {
         }
         VStack(alignment:.leading,spacing:6) {
             Kicker("常用操作").padding(.bottom,5)
-            LineItem(icon:"safari",title:"网页控制台",detail:hub.active?.base ?? "") { hub.open(0) }
+            LineItem(icon:"faceid",title:"服务器管理",detail:"验证后直接进入") { hub.open(0) }
+            Divider()
+            LineItem(icon:"person.2",title:"账号与授权") { hub.open(1) }
+            Divider()
+            LineItem(icon:"slider.horizontal.3",title:"上下文与思考",detail:"网关 3.3.0") { hub.open(11) }
             Divider()
             LineItem(icon:"chevron.left.forwardslash.chevron.right",title:"Codex 工作台",detail:hub.health?.codex ?? "") { hub.tab=2 }
             Divider()
@@ -350,10 +355,11 @@ struct More:View {
                     if lockError { Text(DeviceIdentity.hasUsage ? "请先给设备设置锁屏密码。" : DeviceIdentity.missingUsage).font(.caption) }
                     Kicker("云渡管理").padding(.top,5)
                     VStack(spacing:2) {
-                        LineItem(icon:"safari",title:"完整网页") { hub.open(0) }
+                        LineItem(icon:"faceid",title:"管理控制台") { hub.open(0) }
                         LineItem(icon:"person.2",title:"账号与授权") { hub.open(1) }
                         LineItem(icon:"key",title:"创建和管理 Key") { hub.open(8) }
                         LineItem(icon:"square.stack.3d.up",title:"模型管理",detail:"网关 3.2.4+") { hub.open(10) }
+                        LineItem(icon:"slider.horizontal.3",title:"上下文与思考",detail:"网关 3.3.0") { hub.open(11) }
                         LineItem(icon:"arrow.triangle.swap",title:"调度") { hub.open(3) }
                         LineItem(icon:"network",title:"网络诊断") { hub.open(2) }
                         LineItem(icon:"lock.shield",title:"住宅 IP 锁定") { hub.open(9) }
@@ -368,7 +374,7 @@ struct More:View {
                 DeviceCheck(identity: hub.grantIdentity)
                 Kicker("运行环境")
                 Text("建议使用 Ubuntu 22.04、24.04 或 Debian 12，需 systemd、Python 3.10 及以上、SSH、SFTP 和管理员权限。新站需提前在云防火墙放行 TCP 80 与 HTTPS 端口，默认 8443。请保留 SSH 登录端口。").font(.footnote).foregroundStyle(Color.dusk).lineSpacing(4)
-                Text("云渡 4.3.0 (430)   ·   独立站点包").font(.caption).foregroundStyle(Color.cream)
+                Text("云渡 4.4.0 (440)   ·   独立站点包").font(.caption).foregroundStyle(Color.cream)
             }.frame(maxWidth:740).padding(22)
         }
     }

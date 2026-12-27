@@ -43,7 +43,7 @@ for attempt in 1 2 3; do
     echo "Foreground cycle $attempt completed with PID $pid"
 done
 mkdir -p out
-xcrun simctl io "$id" screenshot out/YunDu-4.3.0-iPhone.png
+xcrun simctl io "$id" screenshot out/YunDu-4.4.0-iPhone.png
 xcrun simctl terminate "$id" com.rfjiuguan.yundu.console
 data=$(xcrun simctl get_app_container "$id" "$bundle" data)
 marker="$data/Documents/navigation-check"

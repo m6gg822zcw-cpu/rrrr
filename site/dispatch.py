@@ -9,6 +9,10 @@ import re
 import secrets
 import sqlite3
 import time
+import weakref
+from collections import OrderedDict
+from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -119,6 +123,7 @@ class Dispatch:
     def __init__(self, directory: Path, secret: bytes):
         self.key = secret
         self.file = directory / "dispatch.sqlite"
+        self.context = ContextCache()
         self.waiting = 0
         self.lock = asyncio.Lock()
         self.failures = 0
@@ -280,6 +285,7 @@ class Dispatch:
         with self.db() as c:
             c.execute("DELETE FROM sessions WHERE id=?", (ident,))
             self._forget(c, "session:" + ident)
+        self.context.clear(ident)
 
     def _key_digest(self, token: bytes):
         return hmac.digest(self.key, b"yundu-api-v3\x00" + token, "sha256")
@@ -333,6 +339,7 @@ class Dispatch:
                 raise GateError("missing", 404)
 
             self._forget(c, "key:" + ident)
+        self.context.clear("key:" + ident)
 
     def toggle_key(self, ident, enabled):
         self._validate_key_id(ident)
@@ -351,6 +358,8 @@ class Dispatch:
                 if found:
                     raise GateError("key_expired")
                 raise GateError("missing", 404)
+        if not enabled:
+            self.context.clear("key:" + ident)
 
     def record_key(self, sid, status):
         """Count each authenticated external call once, after stream completion."""
@@ -454,3 +463,340 @@ class Dispatch:
             raise GateError("queued_timeout", 503) from None
         finally:
             self.waiting -= 1
+
+
+# Chat Completions is stateless in Studio 0.4.2. Never infer a conversation
+# from an IP, account, model, prompt prefix or an ordinary API key. A client
+# supplies a per-chat identifier, or the owner explicitly dedicates one key to
+# one chat. Replayed data gets the same validation as the original request.
+def _context_options(headers, obj):
+    def values(key):
+        if hasattr(headers, "getlist"):
+            return headers.getlist(key)
+        return [v for k,v in headers.items() if k.lower() == key]
+
+    identifiers = list(values("x-yundu-conversation"))
+    modes = values("x-yundu-context")
+    field = "yundu_conversation_id"
+    adjusted = obj
+    if field in obj:
+        adjusted = obj.copy()
+        identifiers.append(adjusted.pop(field))
+    meta = obj.get("metadata")
+    if isinstance(meta,dict) and field in meta:
+        adjusted = adjusted.copy()
+        adjusted["metadata"] = meta.copy()
+        identifiers.append(adjusted["metadata"].pop(field))
+        if not adjusted["metadata"]:
+            del adjusted["metadata"]
+    if len(identifiers) > 1 or len(modes) > 1:
+        raise GateError("context_id",400)
+    ident = identifiers[0] if identifiers else None
+    if identifiers and (not isinstance(ident,str) or not re.fullmatch(r"[a-zA-Z0-9_.:-]{16,128}",ident)
+                        or ident.lower().startswith(("sk-", "ghp_", "github_pat_"))):
+        raise GateError("context_id",400)
+    mode = modes[0] if modes else "auto"
+    if mode not in ("auto","reset","continue","next"):
+        raise GateError("context_id",400)
+    return ident,mode,adjusted
+
+
+def _text_message(row):
+    if not isinstance(row,dict) or row.get("role") not in ("system","developer","user","assistant"):
+        return False
+    if any(k not in ("role","name","content") for k in row):
+        return False
+    if "name" in row and not isinstance(row["name"],str):
+        return False
+    body = row.get("content")
+    if isinstance(body,str):
+        return True
+    return isinstance(body,list) and bool(body) and all(
+        isinstance(part,dict) and set(part)=={"type","text"} and
+        part["type"] in ("text","input_text","output_text") and isinstance(part["text"],str)
+        for part in body)
+
+
+def _encoded(value):
+    return json.dumps(value,ensure_ascii=False,separators=(",",":"),allow_nan=False).encode("utf-8")
+
+
+def _prefix(rows):
+    pos = 0
+    while pos < len(rows) and rows[pos]["role"] in ("system","developer"):
+        pos += 1
+    return rows[:pos], rows[pos:]
+
+
+def _advance(row):
+    # In role play, repeated short "continue" instructions are intentional
+    # new turns. Keep longer repeated user questions as regeneration.
+    text=row["content"]
+    if isinstance(text,list):
+        text="".join(part["text"] for part in text)
+    return text.strip().rstrip("。.!！…").strip().casefold() in ("继续","continue")
+
+
+class _ContextTurn:
+    """Observe complete public assistant text only. Never relay or log this collector."""
+    def __init__(self, obj, raw):
+        self.obj, self.raw = obj, raw
+        self.note = ""
+        self.scope = self.subject = self.version = None
+        self.valid, self.checked = True, False
+        self.rows = None
+        self.stream = self.done = False
+        self.buffer = bytearray()
+
+    def _discard(self):
+        self.rows = None
+        self.buffer.clear()
+
+    def capture(self, body):
+        """JSON object already parsed by the public model alias path."""
+        if self.rows is None:
+            return
+        try:
+            self._frame(body,False)
+        except (ValueError,TypeError,RecursionError,OverflowError):
+            self._discard()
+
+    def _frame(self, body, stream):
+        if not isinstance(body,dict) or body.get("error") is not None:
+            return self._discard()
+        choices = body.get("choices")
+        if stream and choices == [] and "usage" in body:
+            return
+        if not isinstance(choices,list) or len(choices)!=1 or not isinstance(choices[0],dict):
+            return self._discard()
+        choice = choices[0]
+        if choice.get("index",0)!=0 or choice.get("finish_reason") not in (None,"stop"):
+            return self._discard()
+        message = choice.get("delta" if stream else "message")
+        if not isinstance(message,dict) or message.get("role","assistant")!="assistant":
+            return self._discard()
+        if any(message.get(k) for k in ("tool_calls","function_call","audio","images","refusal")):
+            return self._discard()
+        text = message.get("content")
+        if text is None and stream:
+            return  # role, usage and reasoning are not part of the replay
+        if not isinstance(text,str) or len(text) > ContextCache.MAX_ENTRY:
+            return self._discard()
+        chunk = text.encode()
+        if len(self.buffer)+len(chunk)>ContextCache.MAX_ENTRY:
+            return self._discard()
+        self.buffer.extend(chunk)
+        if not stream:
+            self.done=True
+
+    def feed(self,chunk,kind):
+        """For SSE, each chunk is one canonical event from native.StreamCheck."""
+        if kind=="sse" and chunk==b"data: [DONE]\n\n":
+            # Keep the terminal marker even when a tool or media delta made
+            # this turn uncacheable. An older text branch must not resurface.
+            self.stream=self.done=True
+            return
+        if self.rows is None:
+            return
+        try:
+            if kind=="json" and len(self.buffer)+len(chunk)<=ContextCache.MAX_ENTRY:
+                self.buffer.extend(chunk)
+                return
+            if kind!="sse" or len(chunk)>ContextCache.MAX_ENTRY:
+                return self._discard()
+            self.stream=True
+            data=b"\n".join(line[5:].lstrip() for line in chunk.split(b"\n")
+                            if line.startswith(b"data:")).strip()
+            if not data:
+                return
+            if data==b"[DONE]":
+                self.done=True
+            else:
+                self._frame(json.loads(data),True)
+        except (ValueError,TypeError,RecursionError,OverflowError):
+            self._discard()
+
+    def completed(self):
+        if self.rows is not None and not self.done and not self.stream:
+            data,self.buffer=self.buffer,bytearray()
+            self.capture(json.loads(data))
+        if self.rows is None or not self.done or not self.buffer.strip():
+            return None
+        return self.rows+[{"role":"assistant","content":self.buffer.decode()}]
+
+
+class ContextCache:
+    """Bounded per-process encrypted cache. No transcript in SQLite, logs or backups."""
+    TTL = 30*60
+    MAX_SESSIONS = 64
+    MAX_BYTES = 8*1024*1024
+    MAX_ENTRY = 1024*1024
+    MAX_ROWS = 2048
+
+    def __init__(self):
+        self._mac = secrets.token_bytes(32)
+        self._cipher = AESGCM(AESGCM.generate_key(bit_length=256))
+        self._records = OrderedDict()
+        self._active = weakref.WeakSet()
+        self._bytes = 0
+
+    def _subject(self,sid):
+        return hmac.digest(self._mac,b"owner\0"+sid.encode(),"sha256")
+
+    def _drop(self,key):
+        rec=self._records.pop(key,None)
+        if rec is not None:
+            self._bytes-=len(rec["cipher"])
+            if rec["timer"] is not None:
+                rec["timer"].cancel()
+
+    def _expire(self,key,version):
+        if self._records.get(key,{}).get("version")==version:
+            self._drop(key)
+
+    def _purge(self):
+        now=time.monotonic()
+        for key,rec in list(self._records.items()):
+            if rec["until"]<=now:
+                self._drop(key)
+
+    def clear(self,sid=None):
+        if isinstance(sid,str):
+            sid=sid.removeprefix("session:")
+        subject=None if sid is None else self._subject(sid)
+        before=len(self._records)
+        for key,rec in list(self._records.items()):
+            if subject is None or rec["subject"]==subject:
+                self._drop(key)
+        for turn in tuple(self._active):
+            if subject is None or turn.subject==subject:
+                turn.valid=False
+                turn._discard()
+        return before-len(self._records)
+
+    def prepare(self,headers,sid,ref,actual,obj,raw,limit,single=False):
+        ident,mode,request=_context_options(headers,obj)
+        turn=_ContextTurn(request,raw)
+        rows=request.get("messages")
+        users=sum(1 for row in rows if isinstance(row,dict) and row.get("role")=="user") if isinstance(rows,list) else 0
+        if ident is None and not (single is True and sid!="master"):
+            if mode!="auto":
+                raise GateError("context_id",400)
+            turn.note="客户端已带历史" if users>1 or (isinstance(rows,list) and any(
+                isinstance(row,dict) and row.get("role")=="assistant" for row in rows)) else "仅收到本轮，未启用续接"
+            return turn
+
+        model=actual or request.get("model")
+        if not isinstance(model,str) or not model:
+            raise GateError("invalid_model",422)
+        # HMAC prevents storing even user-supplied conversation identifiers.
+        turn.subject=self._subject(sid)
+        turn.scope=hmac.digest(self._mac,b"chat\0"+_encoded([sid,ref,model.removeprefix("models/"),ident]),"sha256")
+        self._purge()
+        rec=self._records.get(turn.scope)
+        turn.version=rec["version"] if rec else None
+        self._active.add(turn)
+        if mode=="continue" and not rec:
+            raise GateError("context_missing")
+        if (not isinstance(rows,list) or len(rows)>self.MAX_ROWS or not users
+                or not all(_text_message(row) for row in rows)):
+            turn.note="非纯文本或超限，使用客户端历史"
+        else:
+            supplied,body=_prefix(rows)
+            only_user=users==1 and body[0]["role"]=="user" and all(
+                row["role"] in ("system","developer") for row in body[1:])
+            if not only_user:
+                turn.rows=rows
+                turn.note="采用客户端完整历史"
+            else:
+                old=[]
+                if rec and mode!="reset":
+                    try:
+                        stored=json.loads(self._cipher.decrypt(rec["nonce"],rec["cipher"],turn.scope))
+                    except (InvalidTag,ValueError,RecursionError):
+                        self._drop(turn.scope)
+                        raise GateError("context_missing") from None
+                    previous,old=_prefix(stored)
+                    supplied=supplied or previous
+                retry=(mode not in ("next","continue") and len(old)>=2
+                       and old[-1]["role"]=="assistant" and old[-2]==body[0]
+                       and not _advance(body[0]))
+                if retry:
+                    old=old[:-2]
+                if supplied+old+body!=rows:
+                    request=dict(request,messages=supplied+old+body)
+                # Do not accumulate per-turn trailing system reminders.
+                turn.rows=supplied+old+[body[0]]
+                if retry:
+                    turn.note="同文重新生成，未重复追加"
+                elif old:
+                    turn.note=f"已续接 {len(old)} 条历史"
+                elif mode=="reset":
+                    turn.note="从本轮重新开始"
+                else:
+                    turn.note="单聊首轮，等待完整回复"
+        if request is not obj:
+            try:
+                turn.raw=_encoded(request)
+            except (ValueError,OverflowError,RecursionError):
+                raise GateError("invalid_json",400) from None
+            if len(turn.raw)>limit:
+                raise GateError("context_limit",413)
+            turn.obj=request
+        if turn.rows is not None and (len(turn.rows)>=self.MAX_ROWS or len(turn.raw)>self.MAX_ENTRY):
+            turn._discard()
+            turn.note="超过单聊缓存限制，使用客户端历史"
+        return turn
+
+    def check(self,turn):
+        """Called while holding the upstream FIFO lock. Reject racing stale merges."""
+        if turn is None or turn.scope is None:
+            return
+        self._purge()
+        current=self._records.get(turn.scope,{}).get("version")
+        if not turn.valid or turn.version!=current:
+            raise GateError("context_changed")
+        turn.checked=True
+
+    def finish(self,turn,success):
+        if turn is None or turn.scope is None or not turn.checked:
+            return
+        self._active.discard(turn)
+        turn.checked=False
+        try:
+            if not success or not turn.valid:
+                return
+            current=self._records.get(turn.scope,{}).get("version")
+            if current is not None and current!=turn.version:
+                return
+            # Never continue a stale branch after an unsupported or non-text
+            # successful turn. Failed HTTP and interrupted SSE calls do not commit.
+            rows=turn.completed()
+            if rows is None:
+                if turn.stream and not turn.done:
+                    return
+                self._drop(turn.scope)
+                return
+            payload=_encoded(rows)
+            if len(payload)>self.MAX_ENTRY:
+                self._drop(turn.scope)
+                return
+            nonce=secrets.token_bytes(12)
+            cipher=self._cipher.encrypt(nonce,payload,turn.scope)
+            self._drop(turn.scope)
+            while self._records and (len(self._records)>=self.MAX_SESSIONS or self._bytes+len(cipher)>self.MAX_BYTES):
+                self._drop(next(iter(self._records)))
+            version=secrets.token_bytes(16)
+            try:
+                loop=asyncio.get_running_loop()
+            except RuntimeError:
+                timer=None
+            else:
+                timer=loop.call_later(self.TTL,self._expire,turn.scope,version)
+            self._records[turn.scope]=dict(subject=turn.subject,version=version,nonce=nonce,
+                                            cipher=cipher,until=time.monotonic()+self.TTL,timer=timer)
+            self._bytes+=len(cipher)
+        except (ValueError,OverflowError,RecursionError,TypeError):
+            self._drop(turn.scope)
+        finally:
+            turn._discard()

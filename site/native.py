@@ -215,6 +215,192 @@ class Rejected(Exception):
     pass
 
 
+# AIStudio2API v0.4.2 e0f1c3a8: generation levels are ordered as in
+# internal/aistudio/generate.go, not by the numeric values in its protobuf.
+THINKING_MODES = ("client", "auto", "minimal", "low", "medium", "high", "xhigh", "max")
+_EFFORTS = THINKING_MODES[2:-1]
+_THINKING_NAMES = dict(zip(THINKING_MODES, ("跟随客户端", "模型默认", "极低", "低", "中", "高", "极高", "最大")))
+# Only these exact stable IDs have a fallback budget when the upstream
+# admin catalog is unavailable. Never guess an alias or a preview's limits.
+# https://docs.cloud.google.com/gemini/platform/models/capabilities/thinking
+_BUDGET_LIMITS = {"gemini-2.5-pro": (128,32768), "gemini-2.5-flash": (1,24576),
+                  "gemini-2.5-flash-lite": (512,24576)}
+
+
+def _thinking_info(row):
+    levels = row.get("thinking_levels", row.get("thinkingLevels"))
+    options = set()
+    if isinstance(levels,list):
+        for item in levels[:32]:
+            if isinstance(item,str):
+                level = item.lower()
+                options.add("xhigh" if level in ("extra_high","max") else level)
+    budget = row.get("thinking_budget")
+    caps = row.get("capabilities")
+    return {
+        "thinking_levels": [value for value in _EFFORTS if value in options],
+        "thinking_budget": {k:budget[k] for k in ("min","max") if isinstance(budget,dict)
+                            and type(budget.get(k)) is int and 0 <= budget[k] <= 2**31-1},
+        "capabilities": {k:caps[k] for k in ("thinking","thinking_level","thinking_budget")
+                         if isinstance(caps,dict) and type(caps.get(k)) is bool}
+    }
+
+
+def thinking_catalog(rows):
+    """Project only safe fields from the fixed upstream's authenticated /api/models."""
+    catalog = {}
+    for row in rows[:2048] if isinstance(rows,list) else ():
+        if not isinstance(row,dict) or not isinstance(row.get("id"),str):
+            continue
+        model = row["id"].removeprefix("models/")
+        if _MODEL.fullmatch(model):
+            catalog[model] = _thinking_info(row)
+    return catalog
+
+
+def _thinking_setting(model,mode,info):
+    """Return (effort, budget, receipt). A known unsupported setting must not
+    replace the client's options or be reported as an executed thinking level."""
+    note = "思考 · " + _THINKING_NAMES[mode]
+    if mode == "auto":
+        return "", None, note
+    levels, budget, caps = (info[k] for k in ("thinking_levels","thinking_budget","capabilities"))
+    wanted = "xhigh" if mode == "max" else mode
+    if levels:
+        # Same nearest-tier rule as Studio, preferring the lower tier on ties.
+        rank = _EFFORTS.index(wanted)
+        level = min(levels,key=lambda name: abs(_EFFORTS.index(name)-rank))
+        return level, None, note + " → 请求" + _THINKING_NAMES[level] + "档"
+    if caps.get("thinking_level") is not True and (budget or caps.get("thinking_budget") or model in _BUDGET_LIMITS):
+        lower, upper = _BUDGET_LIMITS.get(model,(1,0))
+        lower, upper = max(1,budget.get("min",lower)), budget.get("max",upper)
+        if upper < lower:
+            return None, None, "思考 · 无有效预算上限，保留客户端设置"
+        # Scale only the thinking allocation. Never inflate the caller's output cap.
+        scale = {"minimal":0,"low":1,"medium":4,"high":8,"xhigh":12,"max":16}
+        value = lower + (upper-lower)*scale[mode]//16
+        return "", value, note + " → 请求预算 " + str(value)
+    if not any(caps.values()) and any(v is False for v in caps.values()):
+        return None, None, "思考 · 目录未声明支持，保留客户端设置"
+    return wanted, None, note + " → 请求" + _THINKING_NAMES[wanted] + "档，由上游判定"
+
+
+def _thinking_remove(obj,field):
+    # _check_tree rejects ambiguous spelling before this helper runs.
+    match = next((k for k in obj if _key(k)==_key(field)),None)
+    return obj.pop(match) if match is not None else None
+
+
+def _thinking_path(obj,*path,create=False):
+    """Copy just the option branches touched by a server override."""
+    for key in path:
+        previous = _thinking_remove(obj,key)
+        if previous is None and not create:
+            return {}
+        if previous is not None and not isinstance(previous,dict):
+            raise Rejected("思考配置需要 JSON 对象。")
+        obj[key] = dict(previous or {})
+        obj = obj[key]
+    return obj
+
+
+def _thinking_fields(kind,obj,effort,budget):
+    """Keep history, tools, output limits, display preferences and streaming intact."""
+    fixed = dict(obj)
+    suffix = False
+    if kind == CHAT:
+        _thinking_remove(fixed,"reasoning_effort")
+        _thinking_remove(_thinking_path(fixed,"reasoning"),"effort")
+        extra = _thinking_path(fixed,"extra_body","google","thinking_config",create=budget is not None)
+        for field in ("thinking_level","thinking_budget"):
+            _thinking_remove(extra,field)
+        if budget is not None:
+            extra["thinking_budget"] = budget
+        elif effort:
+            fixed["reasoning_effort"] = effort
+    elif kind == GEM:
+        # Studio accepts snake_case input, but maps the native proto names.
+        cfg = _thinking_path(fixed,"generationConfig","thinkingConfig",create=bool(effort) or budget is not None)
+        for field in ("thinkingLevel","thinkingBudget"):
+            _thinking_remove(cfg,field)
+        if budget is not None:
+            cfg["thinkingBudget"] = budget
+        elif effort:
+            cfg["thinkingLevel"] = "EXTRA_HIGH" if effort=="xhigh" else effort.upper()
+    elif kind == RESP:
+        reasoning = _thinking_path(fixed,"reasoning",create=bool(effort))
+        _thinking_remove(reasoning,"effort")
+        if effort:
+            reasoning["effort"] = effort
+        items = obj.get("input")
+        # An in-band configuration_update outranks top-level reasoning.effort.
+        suffix = budget is not None or (isinstance(items,list) and any(
+            isinstance(item,dict) and item.get("type")=="configuration_update" for item in items))
+    elif kind == ANTH:
+        cfg = _thinking_path(fixed,"output_config",create=bool(effort))
+        _thinking_remove(cfg,"effort")
+        if effort:
+            cfg["effort"] = effort
+        thinking = _thinking_remove(fixed,"thinking")
+        if thinking is not None and not isinstance(thinking,dict):
+            raise Rejected("thinking 需要 JSON 对象。")
+        # Never enable visible thought blocks when an Anthropic client didn't
+        # request them. An omitted thinking field keeps HideThinking enabled.
+        if thinking and thinking.get("type") in ("enabled","adaptive"):
+            cfg = dict(thinking)
+            _thinking_remove(cfg,"budget_tokens")
+            cfg["type"] = "adaptive" if budget is None else "enabled"
+            if budget is not None:
+                cfg["budget_tokens"] = budget
+            fixed["thinking"] = cfg
+        elif budget is not None:
+            suffix = True
+        items = obj.get("messages")
+        suffix = suffix or (isinstance(items,list) and any(
+            isinstance(item,dict) and item.get("role")=="system" and item.get("output_config") for item in items))
+    # Studio's documented model suffix is applied in prepareMember *after*
+    # per-message settings. It carries budgets where a protocol has no field.
+    # The model base was already resolved by the key's allowlist. Never include
+    # user text in the suffix, mutate prior messages, or issue a retry.
+    if suffix:
+        model = fixed.get("model")
+        if not isinstance(model,str) or not _MODEL.fullmatch(model.removeprefix("models/")):
+            raise Rejected("请从模型目录选择有效的 model。")
+        fixed["model"] = model+"("+ (str(budget) if budget is not None else effort or "auto") +")"
+    return fixed
+
+
+def apply_thinking(kind,path,obj,raw,mode,limit,capabilities=None):
+    """Project an administrator choice onto a single native generation call.
+    Client mode and token-count, compact, and catalog paths are byte-exact."""
+    if mode not in THINKING_MODES:
+        raise Rejected("思考档位无效，请检查管理设置。")
+    clean_path = path.partition("?")[0]
+    generation = (kind,clean_path) in ((CHAT,"/v1/chat/completions"),(RESP,"/v1/responses"),
+                                     (ANTH,"/v1/messages"))
+    if kind==GEM:
+        generation = clean_path.endswith((":generateContent",":streamGenerateContent"))
+    if mode=="client" or not generation:
+        return obj,raw,""
+    model = clean_path.rsplit("/",1)[-1].partition(":")[0] if kind==GEM else obj.get("model")
+    if isinstance(model,str) and model.endswith(")") and "(" in model:
+        return obj,raw,"思考 · 采用上游模型名已有后缀"
+    model = model.removeprefix("models/") if isinstance(model,str) else ""
+    info = _thinking_info(capabilities if isinstance(capabilities,dict) else {})
+    effort,budget,note = _thinking_setting(model,mode,info)
+    if effort is None:
+        return obj,raw,note
+    try:
+        _check_tree(obj,kind)
+        fixed = _thinking_fields(kind,obj,effort,budget)
+        wire = encode_json(fixed)
+    except (ValueError,OverflowError,RecursionError):
+        raise Rejected("无法调整思考设置，请检查请求结构。") from None
+    if len(wire)>limit:
+        raise Rejected("调整思考设置后请求过大，请缩短输入。")
+    return fixed,wire,note
+
+
 _ROUTE = set("""proxy proxyurl proxies apiurl baseurl apibase apibaseurl endpoint headers
 extraheaders authorization cookie apikey accesstoken account accountid xaistudioaccount
 authorizationtoken password upstream httpclient network egress xgoogapikey xapikey""".split())

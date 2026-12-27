@@ -1993,3 +1993,37 @@ input:focus-visible,select:focus-visible,textarea:focus-visible{outline:2px soli
   .ydSave .primary{font-size:14px;padding:0 12px}
   .ydModels .jump>.tag{display:none}
 }
+
+/* The iOS shell has a persistent native bar. Keep site navigation inline above the page. */
+html[data-yundu-app] #adminForm{display:none!important}
+html[data-yundu-app] #updated{padding-bottom:16px}
+@media(max-width:986px) {
+  html[data-yundu-app] header{display:flex;flex-wrap:wrap;height:auto;padding:7px 0;gap:5px}
+  html[data-yundu-app] .brand{display:none}
+  html[data-yundu-app] header .tools{display:flex;width:100%;justify-content:flex-end;margin:0}
+  html[data-yundu-app] header #network{margin-right:auto}
+  html[data-yundu-app] header nav:not([hidden]){position:static;display:grid;grid-template-columns:repeat(5,1fr);width:100%;min-height:42px;height:auto;padding:0;margin:0;background:none;transform:none;box-shadow:none;order:3;border:none}
+  html[data-yundu-app] header nav button{display:flex;flex-direction:row;align-items:center;justify-content:center;gap:3px;height:42px;min-height:42px;font-size:14px;padding:0}
+  html[data-yundu-app] header nav button svg{display:none}
+  html[data-yundu-app] header nav button[aria-current=page]{border-radius:14px;background:#ffdd9c14}
+  html[data-yundu-app] header nav button:before,html[data-yundu-app] header nav button:after{display:none}
+}
+.ydGen{display:grid;gap:12px;min-width:0}
+.ydGen .tips{margin:0;line-height:1.65;font-size:13px;overflow-wrap:anywhere}
+.ydGenHead,.ydGenKey,.ydGenModel,.ydGenDefault,.ydGenKey label{display:flex;align-items:center;gap:10px;margin:0}
+.ydGenHead{margin-top:6px}
+.ydGenHead b{font-size:17px;color:var(--gold)}
+.ydGenHead>div,.ydGenKey label,.ydGenModel>span,.ydGenDefault>span{flex:1;min-width:0;overflow-wrap:anywhere}
+.ydGenHead small,.ydGenKey small,.ydGenModel small{display:block;margin-top:4px;color:var(--soft);font-size:12px;overflow-wrap:anywhere}
+.ydGen .chip,.ydGen .link{flex-shrink:0;min-height:42px;font-size:13px}
+.ydGen select{height:44px;width:min(47%,190px);padding:0 10px;font-size:15px;margin:0}
+.ydGenModels{border-block:1px solid #fceacd26;padding:2px 0;min-width:0}
+.ydGenModels summary{padding:12px 0;color:var(--gold);font-size:15px;cursor:pointer}
+.ydGenModels summary small{float:right;color:var(--soft)}
+.ydGenModels[open] .tips{padding-bottom:12px}
+.ydGenModel,.ydGenKey{padding:8px 0;font-size:14px}
+.ydGenModel+.ydGenModel,.ydGenKey+.ydGenKey{border-top:1px solid #fbebff17}
+.ydGenKey label{cursor:pointer;min-height:44px}
+.ydGenKey input[type=checkbox]{accent-color:var(--gold);width:20px;height:20px;min-height:0;flex-shrink:0;margin:0}
+.ydGen .ydSave{display:flex;justify-content:space-between;align-items:center;gap:6px;position:sticky;bottom:0;padding:10px 0;background:#181c36;color:var(--gold);font-size:13px}
+.ydGen .ydSave .primary{min-height:45px;flex-shrink:0}

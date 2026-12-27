@@ -8,8 +8,8 @@ with zipfile.ZipFile(ipa) as z:
     assert all(n.startswith("Payload/") and ".." not in Path(n).parts for n in names)
     assert not any("_CodeSignature" in n or "embedded.mobileprovision" in n for n in names)
     p=plistlib.loads(z.read(prefix+"Info.plist"))
-    assert p["CFBundleShortVersionString"]=="4.3.0" and p["CFBundleExecutable"]=="YunDu"
-    assert str(p["CFBundleVersion"])=="430" and p["MinimumOSVersion"]=="17.0"
+    assert p["CFBundleShortVersionString"]=="4.4.0" and p["CFBundleExecutable"]=="YunDu"
+    assert str(p["CFBundleVersion"])=="440" and p["MinimumOSVersion"]=="17.0"
     assert p["DTPlatformName"]=="iphoneos" and set(p["UIDeviceFamily"])=={1,2}
     assert p["CFBundleIdentifier"]=="com.rfjiuguan.yundu.console"
     assert isinstance(p.get("NSFaceIDUsageDescription"), str) and p["NSFaceIDUsageDescription"].strip()
@@ -40,6 +40,8 @@ with zipfile.ZipFile(ipa) as z:
         if item=="hero.jpg": assert b==Path("Resources",item).read_bytes()
     assert not any(n.lower().endswith((".gz",".tgz",".tar",".zip",".tar.xz",".env",".pem",".key",".db",".py",".html",".js",".css",".yaml")) or "/site/" in n or "/web/" in n for n in names)
     assert b"external.package.choose" in binary
+    assert b"yunduExpired" in binary or b"window.webkit.messageHandlers" in binary
+    assert b"consoleSession" in binary or b"consoleOrigin" in binary
     assert b"YUNDU_LONG_CHECK" not in binary
     print("External site picker present. No bundled site or deployment archive.")
 print("IPA SHA256",hashlib.sha256(ipa.read_bytes()).hexdigest())

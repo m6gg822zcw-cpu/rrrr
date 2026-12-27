@@ -164,7 +164,7 @@ struct DeployPage: View {
                 if !expected.isEmpty && verified == nil { Text("校验值不匹配，已阻止上传。").font(.footnote).foregroundStyle(.orange) }
             }
             if verified != nil {
-                Label(file.known ? "云渡站点 3.2.4 · 校验一致" : "与输入的 SHA-256 一致",systemImage:"checkmark.shield")
+                Label(file.known ? "云渡站点 \(file.release) · 校验一致" : "与输入的 SHA-256 一致",systemImage:"checkmark.shield")
                     .font(.footnote.bold()).foregroundStyle(.mint)
                 Text(file.digest).font(.caption2.monospaced()).textSelection(.enabled).foregroundStyle(Color.dusk)
             }

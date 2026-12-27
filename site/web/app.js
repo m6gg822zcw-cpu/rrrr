@@ -498,6 +498,62 @@ function modelRows(extra = []) {
     id, alias:'', enabled: !saved.length, ...rows.get(id), synced:current.has(id),
   }));
 }
+const effortNames = Object.freeze({client:'跟随客户端',auto:'模型默认',minimal:'极低',low:'低',medium:'中',high:'高',xhigh:'极高',max:'最大'});
+function effortOptions(value, inherit=false) {
+  const options = inherit ? {'':'跟随全局',...effortNames} : effortNames;
+  return Object.entries(options).map(([key,label]) => `<option value="${key}" ${key===value?'selected':''}>${label}</option>`).join('');
+}
+function conversationLink() {
+  const g=data.generation;
+  if (!g) return '';
+  return jump('conversationSettings','wave','上下文与思考',
+    `思考 · ${effortNames[g.default]}　单聊续接 · ${g.single.length} 个 Key`,
+    Object.keys(g.models).length?pill('按模型'): '');
+}
+function conversationSettings() {
+  const g=data.generation;
+  if (!g) return;
+  if (data.chat_mode!=='native') {
+    modal('上下文与思考','<p>当前站点没有启用原生多协议转发。请先核对站点的 YUNDU_CHAT_MODE 设置，切换到 native 后重新部署控制台。</p>');
+    return;
+  }
+  const keys = data.keys || [];
+  const rows = modelRows(Object.keys(g.models));
+  modal('上下文与思考',`<div class="ydGen" id="ydGen" data-revision="${g.revision}">
+    <div class="ydGenHead"><span class="symbol">${ico('wave')}</span><div><b>思考深度</b><small>应用于新的模型请求</small></div>
+    ${button('genMax','全部最大',null,'chip')}</div>
+    <label class="ydGenDefault"><span>全局档位</span><select id="ydEffort">${effortOptions(g.default)}</select></label>
+    <p class="tips" id="ydEffortTip" aria-live="polite"></p>
+    <details class="ydGenModels"><summary>按模型设置 <small id="ydGenCount"></small></summary>
+    ${rows.map(m=>`<label class="ydGenModel"><span>${esc(m.alias||m.id)}${m.alias?'<small>'+esc(m.id)+'</small>':''}</span><select data-model-id="${esc(m.id)}">${effortOptions(g.models[m.id]||'',true)}</select></label>`).join('') || '<p class="tips">绑定账号并同步模型后可单独设置。</p>'}
+    </details>
+    <p class="tips">单独设置优先于全局。已带上游档位后缀的模型沿用原档。请求透视会显示网关交给上游的设置。</p>
+    <div class="ydGenHead"><span class="symbol">${ico('flow')}</span><div><b>单聊续接</b><small>适用于只发送最新一句的 Tavo 对话</small></div></div>
+    <p class="tips">客户端已发送完整历史时直接使用。只在一个 Key 专供一段聊天时勾选，共用可能导致串聊。换聊天前请清空记录或换 Key。</p>
+    ${keys.map(k=>`<div class="ydGenKey"><label><input type="checkbox" data-single="${esc(k.id)}" ${g.single.includes(k.id)?'checked':''}><span>${esc(k.name)}<small>•••• ${esc(k.last4)}${k.enabled?'':' · 已停用'}</small></span></label>
+    ${button('genClear:'+esc(k.id),'清空记录',null,'link')}</div>`).join('')||'<p class="tips">请先创建专用 Key。</p>'}
+    <p class="tips">只续接 OpenAI Chat Completions 的纯文本对话。记录在服务器内存中加密保留 30 分钟，重启或容量不足时会清除。关闭单聊续接将清除该 Key 的缓存。</p>
+    <details class="ydGenModels"><summary>一个 Key 有多段聊天？</summary>
+      <p class="tips">保持单聊续接关闭，客户端发送完整历史。也可为每个聊天使用独立的随机 ID，通过请求头 X-Yundu-Conversation 或请求体 yundu_conversation_id 传入。使用 16 至 128 位字母、数字、点、冒号、下划线或短横线。</p>
+      <p class="tips">X-Yundu-Context 设为 reset 开启新聊天，continue 要求已有记录，next 追加相同问题。不要使用密钥、手机号或邮箱作 ID。</p>
+    </details>
+    <div class="ydSave"><span id="ydGenSummary"></span>${button('genSave','保存设置','check','primary')}</div>
+  </div>`);
+  $('#ydGen').addEventListener('change',reviewGeneration);
+  reviewGeneration();
+}
+function reviewGeneration() {
+  const settings=$('#ydGen');
+  const mode=$('#ydEffort').value;
+  $('#ydEffortTip').textContent = mode==='client'?'保留客户端传入的参数，不指定时由上游选择。':
+    mode==='auto'?'清除已有思考档位和预算，由模型按默认策略处理。':
+    (mode==='max'?'请求该模型支持的最高档位或最大预算。':'请求「'+effortNames[mode]+'」档，缺少该档时使用可用档位。')+'实际深度受模型和上游限制，可能增加首字等待和用量。';
+  const models=Object.fromEntries([...settings.querySelectorAll('[data-model-id]')].filter(e=>e.value).map(e=>[e.dataset.modelId,e.value]));
+  const single=[...settings.querySelectorAll('[data-single]:checked')].map(e=>e.dataset.single);
+  $('#ydGenCount').textContent=Object.keys(models).length+' 个例外';
+  $('#ydGenSummary').textContent=effortNames[mode]+' · '+single.length+' 个单聊';
+  return {revision:Number(settings.dataset.revision),default:mode,models,single};
+}
 function modelShelf(account) {
   if (!data.model_policy) return catalog(account);
   const configured = !!data.model_policy.models.length;
@@ -702,6 +758,7 @@ function access() {
     <div class="routeLine"><div><b>${esc(p ? liveName(p) : data.binding?'账号待检查':'待绑定账号')}</b><small>${!data.running ? '服务已停止' : data.online ? '服务在线' : '服务准备中'} · ${data.chat_mode === 'native' ? '多协议透传' : 'OpenAI 兼容'}</small></div>
     <div class="inlineTools">${next}${data.binding ? button('unbind','解绑',null,'redlink') : ''}</div></div>
     ${data.chat_mode === 'native' ? button('guide','多协议接入地址','link','secondary wide') : ''}
+    ${conversationLink()}
     ${modelShelf(p)}
   </div>
   <div class="card keyShelf">${section('我的密钥',button('keyNew','创建 Key','key'))}
@@ -955,7 +1012,7 @@ function openDuckWizard() {
 
 function my() {
   return (
-    heading('我的', '云渡 V3.2.4　·　私人控制台') + egressLink() +
+    heading('我的', '云渡 V3.3.0　·　私人控制台') + egressLink() +
     `<div class="card list">${jump('tab8', 'key', '密钥与接入', data.binding ? '已指定 ' + liveName(active()) : '当前未绑定')}
  ${jump('tab7', 'eye', '请求透视', data.traces.length + ' 条结构记录')}
  ${jump('tab6', 'chart', '用量统计', '过去 24 小时的请求与耗时')}
@@ -966,7 +1023,7 @@ function my() {
  ${jump('replayDawn','play','重播启动动画','星海渡舟')}
  ${jump('privacy', 'shield', '数据与隐私', '采样范围、存储和清除')}
  ${jump('logout', 'me', '退出管理员', '不影响已保存的 Google 账号和绑定')}</div>
- <p class="tips">生成服务版本　${esc(data.version || '未报告')}<br>云渡服务　${esc(data.release || "未报告")}<br>控制台　3.2.4</p>`
+ <p class="tips">生成服务版本　${esc(data.version || '未报告')}<br>云渡服务　${esc(data.release || "未报告")}<br>控制台　3.3.0</p>`
   );
 }
 function alerts() {
@@ -1041,7 +1098,9 @@ const why = {
   pending: '处理中',
   invalid_model: '模型标识不受支持',
   model_forbidden: '此密钥未获授权或模型已改名，请刷新模型列表。',
-  model_stale: '模型权限已更新，请刷新模型列表后重试。',
+  model_stale: '模型或思考配置已更改，请刷新后重试。',
+  context_id: '会话标识缺失、重复或格式无效。',context_limit: '上下文超限，请携带压缩后的历史。',
+  context_changed: '对话已更新或清空，请刷新后重试。',context_missing: '续接记录已失效，请携带完整历史。',
   memory_protection: '内存保护',
   queue_full: '队列已满',
 };
@@ -1243,7 +1302,7 @@ function traceItems() {
 }
 function tracePage() {
   return (
-    heading('请求透视', (data.chat_mode === 'native' ? '原生多协议已启用 · 3.2.4' : data.chat_mode === 'tavo' ? 'Tavo 兼容已启用 · R3' : data.chat_mode === 'strict' ? '严格模式 · R3' : '当前网关未报告兼容模式') + '。保留最近 120 条请求结构。正文、密钥和回复不会写入透视记录。') +
+    heading('请求透视', (data.chat_mode === 'native' ? '原生多协议已启用 · 3.3.0' : data.chat_mode === 'tavo' ? 'Tavo 兼容已启用 · R3' : data.chat_mode === 'strict' ? '严格模式 · R3' : '当前网关未报告兼容模式') + '。保留最近 120 条请求结构。正文、密钥和回复不会写入透视记录。') +
     `<div class="card inspectIntro"><div class="row"><b>${ico('eye')} 结构自检</b>${pill('离线运行', 'good')}</div><p>用一段 Tavo 请求检查系统指令、助手预填和停止词。内容只在当前页面分析。</p><div class="flex">${button('example', '看注入示例', 'wave', 'secondary')}${button('analyze', '检查 JSON', 'eye')}</div></div>
  <div class="card list">${jump('streamTest','wave','流式自测','看 5 段测试数据能否逐段到达浏览器')}</div>
  <div class="filters">${[
@@ -1584,7 +1643,7 @@ function render(forceEgress = false) {
       <div>${section('创建密钥')}<p>在「密钥」选择转发账号，创建 Key 并复制接入地址，即可配置客户端。</p></div>
       <div>${section('随时访问')}<p>手机和电脑打开同一地址。iPhone 可用 Safari 的分享菜单添加到主屏幕。</p></div>
     </div>`;
-    $('#updated').textContent = '云渡 3.2.4 · 私人控制台';
+    $('#updated').textContent = '云渡 3.3.0 · 私人控制台';
     return;
   }
   if (tab === 1 && $('#accountList') && document.activeElement === $('#search')) {
@@ -1606,8 +1665,8 @@ function render(forceEgress = false) {
     });
   }
   $('#updated').textContent = SAMPLE
-    ? '云渡 3.2.4 · 演示数据 · 不连接真实服务'
-    : `${time(updated)} 已同步 · ${usage?.ok ? '用量 ' + time(ledgerAt) : '用量暂不可用'} · 云渡 3.2.4`;
+    ? '云渡 3.3.0 · 演示数据 · 不连接真实服务'
+    : `${time(updated)} 已同步 · ${usage?.ok ? '用量 ' + time(ledgerAt) : '用量暂不可用'} · 云渡 3.3.0`;
 }
 function modal(title, body) {
   stopProbe();
@@ -1727,7 +1786,7 @@ async function request(path, body, ctrl = new AbortController()) {
       signal: ctrl.signal,
     });
     if (!response.ok) {
-      const codes = ['key_expired','too_many_keys','key_fields','login_pending','busy','view_unavailable','memory_protection','bound','model_conflict','model_config','model_stale','model_missing'];
+      const codes = ['key_expired','too_many_keys','key_fields','login_pending','busy','view_unavailable','memory_protection','bound','model_conflict','model_config','model_stale','generation_settings','model_missing'];
       let reason;
       if (response.status !== 401) {
         try { reason = (await response.json())?.error?.code; } catch {}
@@ -1757,6 +1816,8 @@ function wipe() {
 async function syncNow(force = false, forceEgress = false) {
   if (SAMPLE) {
     data = SAMPLE;
+    data.generation ??= {revision:0,default:'client',single:[],models:{},capabilities:0};
+    data.chat_mode ??= 'native';
     data.model_policy ??= {revision:0,models:[],limits:{}};
     usage = data.usage;
     updated = ledgerAt = Date.now();
@@ -1794,14 +1855,14 @@ async function syncNow(force = false, forceEgress = false) {
     if (id !== sequence) return;
     // A transient poll failure should leave unsaved edits in the dialog. Auth
     // failures still close the editor, and writes check the original revision.
-    if (data && pop.open && pop.querySelector('.ydPolicy') &&
+    if (data && pop.open && pop.querySelector('.ydPolicy,.ydGen') &&
         (e.name==='TypeError' || e.name==='AbortError' || /^(408|429|5\d\d)$/.test(e.message))) {
       network('同步延迟','warn');
       return;
     }
     wipe();
     locked = e.message === '401';
-    err = locked ? '' : e.message==='version' ? '网关尚未升级至云渡 3.2，请检查部署。' : '暂时无法读取上游状态，请检查服务、HTTPS 地址和版本。';
+    err = locked ? '' : e.message==='version' ? '网关尚未升级至云渡 3.3.0，请检查部署。' : '暂时无法读取上游状态，请检查服务、HTTPS 地址和版本。';
     network(locked ? '待登录' : '连接异常', 'warn');
   } finally {
     if (id === sequence) {
@@ -1831,6 +1892,10 @@ function mockAction(name, o) {
     net = data.net,
     r = net.profiles.find((a) => a.id === o.id);
   switch (name) {
+    case 'generation_settings':
+      data.generation={...o,revision:o.revision+1,capabilities:0};
+      break;
+    case 'context_clear': return {count:0};
     case 'model_catalog':
       data.model_policy.models=o.models;
       data.model_policy.revision++;
@@ -2092,6 +2157,31 @@ document.addEventListener('click', async (e) => {
         modal('接入客户端', `<ol class="steps"><li>添加并绑定账号<small>到「账号」完成授权、启动服务，回到此页选择就绪的账号。</small></li><li>创建 Key<small>为每个客户端单独创建，复制并妥善保存。</small></li><li>配置 Tavo<small>选择 OpenAI 兼容接口，填入下面的基础地址和刚创建的 Key，拉取模型后选择该 Key 已授权的模型。</small></li></ol>
         <code class="key">${esc(url)}</code>${button('copy','复制基础地址','copy','secondary wide')}
         <p class="tips">${data.chat_mode === 'tavo' ? 'Tavo 兼容已启用 · R3。支持文本、流式、停止词、助手预填和客户端函数。部分扩展参数会被忽略，处理结果见「我的 → 请求透视」。' : '按严格格式发送纯文本。可选一条开头的 system，随后 user 与 assistant 交替，末条为 user。关闭额外参数。'}</p>`);
+        break;
+      case 'conversationSettings':
+        conversationSettings();
+        break;
+      case 'genMax':
+        $('#ydEffort').value='max';
+        pop.querySelectorAll('[data-model-id]').forEach(e=>e.value='');
+        reviewGeneration();
+        break;
+      case 'genSave': {
+        const settings=reviewGeneration();
+        const receipt=await change('generation_settings',settings,'');
+        const asking = [settings.default,...Object.values(settings.models)].some(m=>!['client','auto'].includes(m));
+        toast(asking && !receipt.capabilities?'设置已保存，未取得能力目录，实际档位由上游决定':'对话设置已保存');
+        break;
+      }
+      case 'genClear':
+        if (!b.dataset.confirm) {
+          b.dataset.confirm='1'; b.textContent='确认清空';
+          setTimeout(()=>{delete b.dataset.confirm; b.textContent='清空记录';},5500);
+        } else {
+          const receipt=await op('context_clear',{id:arg});
+          delete b.dataset.confirm; b.textContent='清空记录';
+          toast('已清空 '+receipt.count+' 段会话');
+        }
         break;
       case 'modelCatalog':
         openModelCatalog();
@@ -2490,7 +2580,8 @@ document.addEventListener('click', async (e) => {
         model_exists:'这个上游 ID 已在目录中，可直接搜索编辑。',
         model_config:'请核对模型 ID、客户端名称和授权范围。',
         model_conflict:'名称与其他模型冲突，请检查重复的名称或原 ID。',
-        model_stale:'模型配置已更新。请关闭此窗口，刷新后再编辑。',
+        generation_settings:'请检查模型档位和 Key 列表，并确认网关开启原生多协议。',
+        model_stale:'设置已更新。请关闭此窗口，刷新后再编辑。',
         model_missing:'对应的模型或密钥已变化，请刷新后重新选择。',
         key_fields:'请核对密钥名称与有效期。',
         key_expired:'密钥已到期，请创建新 Key。',

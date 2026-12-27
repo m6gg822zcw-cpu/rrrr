@@ -8,6 +8,8 @@ struct WebConsole: View {
     let serverID: UUID
     let origin: String
     let destination: Int
+    let store: WKWebsiteDataStore
+    let expired: () -> Void
     let onClose: () -> Void
 
     @State private var attempt = UUID()
@@ -27,7 +29,7 @@ struct WebConsole: View {
         VStack(spacing: 0) {
             HStack(spacing: 12) {
                 Button(action: onClose) {
-                    Label("首页", systemImage: "chevron.left")
+                    Label("退出管理", systemImage: "lock")
                         .font(.subheadline.weight(.medium))
                         .frame(minHeight: 44)
                 }
@@ -59,7 +61,7 @@ struct WebConsole: View {
                         Button("重新连接", action: retry).buttonStyle(.bordered)
                     }
                 } else {
-                    ConsolePage(route: route, attempt: attempt, current: $attempt, failure: $failure,
+                    ConsolePage(route: route, store:store, expired:expired, attempt: attempt, current: $attempt, failure: $failure,
                                 loading: $isLoading, external: $external, recoveryPending: $recoveryPending)
                         .id(route).id(attempt)
                         .privacySensitive()
@@ -152,7 +154,7 @@ private struct ConsoleRoute: Hashable {
     }
 
     init?(id: UUID, origin: String, tab: Int) {
-        guard Self.valid(id), (0...10).contains(tab),
+        guard Self.valid(id), (0...11).contains(tab),
               let base = URL(string: origin, encodingInvalidCharacters: false),
               base.scheme?.lowercased() == "https", let host = base.host, !host.isEmpty,
               base.user == nil, base.password == nil, base.query == nil, base.fragment == nil,
@@ -178,6 +180,8 @@ private struct ConsoleRoute: Hashable {
 @MainActor
 private struct ConsolePage: UIViewRepresentable {
     let route: ConsoleRoute
+    let store: WKWebsiteDataStore
+    let expired: () -> Void
     let attempt: UUID
     @Binding var current: UUID
     @Binding var failure: String?
@@ -189,7 +193,21 @@ private struct ConsolePage: UIViewRepresentable {
 
     func makeUIView(context: Context) -> WKWebView {
         let config = WKWebViewConfiguration()
-        config.websiteDataStore = WKWebsiteDataStore(forIdentifier: route.id)
+        config.websiteDataStore = store
+        let script = """
+        document.documentElement.dataset.yunduApp = '1';
+        const gate = new MutationObserver(() => {
+           const login = document.getElementById('adminForm');
+           if (login) {
+               gate.disconnect();
+               login.hidden = true;
+               window.webkit.messageHandlers.yunduExpired.postMessage('expired');
+           }
+        });
+        gate.observe(document.documentElement, {childList:true, subtree:true});
+        """
+        config.userContentController.addUserScript(WKUserScript(source:script,injectionTime:.atDocumentStart,forMainFrameOnly:true))
+        config.userContentController.add(context.coordinator,name:"yunduExpired")
         config.preferences.javaScriptCanOpenWindowsAutomatically = false
         let view = WKWebView(frame: .zero, configuration: config)
         view.navigationDelegate = context.coordinator
@@ -213,6 +231,7 @@ private struct ConsolePage: UIViewRepresentable {
 
     static func dismantleUIView(_ view: WKWebView, coordinator: Coordinator) {
         coordinator.active = false
+        view.configuration.userContentController.removeScriptMessageHandler(forName:"yunduExpired")
         view.navigationDelegate = nil
         view.uiDelegate = nil
         view.stopLoading()
@@ -220,7 +239,14 @@ private struct ConsolePage: UIViewRepresentable {
     }
 
     @MainActor
-    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
+    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
+        func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+            guard current, message.frameInfo.isMainFrame, page.route.allows(message.webView?.url),
+                  message.name == "yunduExpired", message.body as? String == "expired" else { return }
+            active = false
+            page.expired()
+        }
+
         var page: ConsolePage
         var active = true
         var navigation: WKNavigation?
@@ -291,7 +317,7 @@ private struct ConsolePage: UIViewRepresentable {
             let script = """
             if (window !== window.top || location.origin !== new URL(entry).origin ||
                 !['/nebula/', '/nebula/index.html'].includes(location.pathname) ||
-                !Number.isInteger(targetTab) || targetTab < 0 || targetTab > 10 ||
+                !Number.isInteger(targetTab) || targetTab < 0 || targetTab > 11 ||
                 typeof window.go !== 'function' || !document.body) return false;
             let done = false;
             const observer = new MutationObserver(routeIfReady);
@@ -301,7 +327,12 @@ private struct ConsolePage: UIViewRepresentable {
                   !/^[0-9]$/.test(document.body.dataset.page)) return;
               done = true;
               observer.disconnect();
-              window.go(targetTab === 10 ? 8 : targetTab);
+              window.go(targetTab >= 10 ? 8 : targetTab);
+              if (targetTab === 11) {
+                const prompt = document.querySelector('main [data-do="conversationSettings"]');
+                if (prompt) prompt.click();
+                else if (typeof window.toast === 'function') window.toast('请先升级至云渡网关 3.3.0。');
+              }
               if (targetTab === 10) {
                 const trigger = document.querySelector('main [data-do="modelCatalog"]');
                 if (trigger) trigger.click();

@@ -1,4 +1,4 @@
-"""云渡 3.2.4 • authenticated console and account-bound native API routes."""
+"""云渡 3.3.0 • authenticated console and account-bound native API routes."""
 
 import asyncio
 import hmac
@@ -50,6 +50,11 @@ STREAM_IDLE_S = _seconds("YUNDU_IDLE_S", 90, 30, 300)
 FIRST_TEXT_S = _seconds("YUNDU_FIRST_TEXT_S", 180, 30, 600)
 
 EXPLAIN = {
+    "generation_settings": "请检查思考深度、模型和单聊 Key 范围。",
+    "context_id": "会话标识格式错误、重复或未指定。请为每段聊天设置独立会话标识。",
+    "context_missing": "续接记录已失效，请携带完整历史或开启新会话。",
+    "context_changed": "对话已更新或清除，请刷新后再试。",
+    "context_limit": "上下文超过限制，请压缩历史或重新开始。",
     "model_forbidden": "此密钥不能调用该模型，请刷新模型列表后选择。",
     "model_config": "请检查模型 ID、公开名称和授权范围。",
     "model_conflict": "模型名称重复或与其他模型 ID 冲突。",
@@ -872,8 +877,22 @@ def make_app(secret, origin, state, transport=None, network_key=None, control=No
                 return out({"ok": True})
             if r.method == "POST" and "op" in r.path_params:
                 op = r.path_params["op"]
-                room = 192*1024 if op in {"model_catalog","model_access","key_create"} else 4096
+                room = 192*1024 if op in {"model_catalog","model_access","key_create","generation_settings"} else 4096
                 _, payload = await read_input(r, room)
+
+                if op == "generation_settings":
+                    if not native_mode:
+                        raise Problem("generation_settings",409)
+                    catalog={}
+                    if payload.get("default") not in ("client","auto") or payload.get("models"):
+                        try:
+                            async with asyncio.timeout(6):
+                                info=await get(client,"/api/models")
+                            if isinstance(info,dict):
+                                catalog=native.thinking_catalog(info.get("models"))
+                        except (Problem,TimeoutError,httpx.HTTPError,ValueError):
+                            pass
+                    return out(ops.set_generation(payload,catalog))
 
                 if op in EGRESS_OPS:
                     if control is None:
@@ -953,6 +972,7 @@ def make_app(secret, origin, state, transport=None, network_key=None, control=No
                 _, obj = await read_input(r, 1024)
                 async with admin_lock:
                     if set(obj) == {"disable"} and obj["disable"] is True:
+                        q.context.clear()
                         save({})
                         q.epoch += 1
                         return out({"ok": True})
@@ -968,6 +988,8 @@ def make_app(secret, origin, state, transport=None, network_key=None, control=No
                         if p["ref"] == obj["ref"] and p["selectable"]:
                             if policy:
                                 await policy.for_binding(p["ref"], row)
+                            if load().get("ref") != p["ref"]:
+                                q.context.clear()
                             save(dict(email=row["id"], ref=p["ref"]))
                             q.epoch += 1
                             return out({"ok": True})
@@ -1059,6 +1081,7 @@ def make_app(secret, origin, state, transport=None, network_key=None, control=No
         locked = False
         sent = False
         raw = wire = None
+        ctx = settings = None
         response = None
         client = None
         released = False
@@ -1069,6 +1092,7 @@ def make_app(secret, origin, state, transport=None, network_key=None, control=No
                 return
             released = True
             try:
+                q.context.finish(ctx,status==200)
                 if status != 200 and policy and sent:
                     policy.invalidate()
                 q.record_key(sid, status)
@@ -1106,8 +1130,21 @@ def make_app(secret, origin, state, transport=None, network_key=None, control=No
             target, adjusted, actual, alias = model_route(grant,path_id,target,obj,raw)
             if generation:
                 if native_mode:
-                    correction = ""
+                    correction = thinking_note = ""
+                    settings=ops.generation_settings()
+                    real=actual or path_id or obj.get("model")
+                    real=real.removeprefix("models/") if isinstance(real,str) else ""
+                    mode=settings["models"].get(real,settings["default"])
                     try:
+                        if kind==native.CHAT and target=="/v1/chat/completions":
+                            ctx=q.context.prepare(r.headers,sid,ref,real,obj,adjusted,MAX_BYTES,
+                                single=sid.startswith("key:") and sid[4:] in settings["single"])
+                            obj,adjusted=ctx.obj,ctx.raw
+                        previous=obj.get("model")
+                        obj,adjusted,thinking_note=native.apply_thinking(kind,target,obj,adjusted,mode,MAX_BYTES,
+                                capabilities=settings["catalog"].get(real))
+                        if previous and previous!=obj.get("model") and not alias:
+                            alias=previous
                         if kind == native.CHAT and target == "/v1/chat/completions":
                             obj, adjusted, correction = native.prepare_chat_stream(
                                 obj, adjusted, r.headers.getlist("accept"), MAX_BYTES)
@@ -1116,6 +1153,8 @@ def make_app(secret, origin, state, transport=None, network_key=None, control=No
                             note = native.CHAT + " · " + correction
                     except native.Rejected as exc:
                         code, note, wire = "unsupported_parameter", str(exc), None
+                    if not code:
+                        note=" · ".join(x for x in (note,ctx.note if ctx else "",thinking_note) if x)
                     report = native.diagnostic(kind, r.scope["path"], obj)
                 else:
                     code, note, wire = chat_request(obj, adjusted, tavo)
@@ -1140,6 +1179,9 @@ def make_app(secret, origin, state, transport=None, network_key=None, control=No
                     raise GateError("binding_changed")
                 q.check(token, ref)
                 q.check_grant(sid, grant)
+                q.context.check(ctx)
+                if settings and ops.generation_settings()["revision"]!=settings["revision"]:
+                    raise GateError("model_stale")
                 ids = r.headers.getlist("idempotency-key")
                 if len(ids) > 1 or (ids and not ids[0]):
                     raise GateError("invalid_idempotency", 400)
@@ -1157,6 +1199,10 @@ def make_app(secret, origin, state, transport=None, network_key=None, control=No
                 raise GateError("binding_changed")
             q.check(token, ref)
             q.check_grant(sid, grant)
+            if generation:
+                q.context.check(ctx)
+                if settings and ops.generation_settings()["revision"]!=settings["revision"]:
+                    raise GateError("model_stale")
             headers = {
                 **native.auth_headers(kind, secret, r),
                 "x-aistudio-account": bound["email"],
@@ -1230,6 +1276,7 @@ def make_app(secret, origin, state, transport=None, network_key=None, control=No
             if alias and delivery.format == "json":
                 body = await controlled_body(response,32*1024*1024)
                 native.public_metadata(body,alias)
+                if ctx: ctx.capture(body)
                 reply = out(body)
                 if logid:
                     reply.headers["x-yundu-trace"] = logid
@@ -1265,6 +1312,7 @@ def make_app(secret, origin, state, transport=None, network_key=None, control=No
                         packets = sse_packets(packets, delivery, kind)
                     async with aclosing(packets):
                         async for chunk in packets:
+                            if ctx: ctx.feed(chunk,delivery.format)
                             yield chunk
                     if check.failed:
                         await release(502, "stream_error")
@@ -1285,6 +1333,7 @@ def make_app(secret, origin, state, transport=None, network_key=None, control=No
                 return
             try:
                 async for chunk in response.aiter_bytes():
+                    if ctx: ctx.feed(chunk,delivery.format)
                     yield chunk
                 await release(200, "ok")
             except (asyncio.CancelledError, GeneratorExit):

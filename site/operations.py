@@ -1,11 +1,13 @@
 """Authenticated control plane. No saved Google or administrator sessions."""
 
 import asyncio
+import json
+import native
 import re
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 
-from dispatch import Dispatch, GateError, trial
+from dispatch import Dispatch, GateError, model_id, trial
 from inspector import Inspector
 from netcheck import NetChecks
 from vitals import Vitals
@@ -159,10 +161,53 @@ class Console:
             self.logs.close()
             self.health.close()
 
+    def generation_settings(self):
+        raw = self.queue.get("generation_v1")
+        if not raw:
+            return dict(revision=0, default="client", models={}, single=[], catalog={})
+        try:
+            saved = json.loads(raw)
+            if (type(saved) is dict and type(saved["revision"]) is int and saved["default"] in native.THINKING_MODES
+                    and type(saved["models"]) is dict and type(saved["single"]) is list and type(saved["catalog"]) is dict):
+                return saved
+        except (TypeError, KeyError, ValueError):
+            pass
+        raise GateError("generation_settings", 503)
+
+    def public_generation(self):
+        saved = self.generation_settings()
+        valid = {k["id"] for k in self.queue.keys()}
+        return {k:v for k,v in saved.items() if k != "catalog" and k != "single"} | {
+            "single": [k for k in saved["single"] if k in valid],
+            "capabilities": len(saved["catalog"])
+        }
+
+    def set_generation(self, obj, catalog):
+        if (not isinstance(obj,dict) or set(obj)!={"revision","default","models","single"}
+            or type(obj["revision"]) is not int or obj["default"] not in native.THINKING_MODES
+            or type(obj["models"]) is not dict or len(obj["models"])>256
+            or any(not model_id(k) or v not in native.THINKING_MODES for k,v in obj["models"].items())
+            or type(obj["single"]) is not list or len(obj["single"])>128
+            or not all(isinstance(k,str) and re.fullmatch("[0-9a-f]{24}",k) for k in obj["single"])):
+            raise GateError("generation_settings",400)
+        old=self.generation_settings()
+        if obj["revision"]!=old["revision"]:
+            raise GateError("model_stale")
+        ids=set(obj["single"])
+        if len(ids)!=len(obj["single"]) or not ids.issubset({k["id"] for k in self.queue.keys()}):
+            raise GateError("generation_settings",400)
+        revision=old["revision"]+1
+        saved=dict(obj, revision=revision, catalog=catalog)
+        self.queue.set("generation_v1",json.dumps(saved,ensure_ascii=False,separators=(",",":")))
+        for changed in ids.symmetric_difference(old["single"]):
+            self.queue.context.clear("key:"+changed)
+        return {"ok":True, "revision":revision,"capabilities":len(catalog)}
+
     def panel(self):
         return dict(
-            release="3.2.4",
+            release="3.3.0",
             model_policy=self.queue.model_policy(),
+            generation=self.public_generation(),
             keys=self.queue.keys(),
             legacy_enabled=self.queue.legacy_enabled(),
             metrics=self.stats,
@@ -175,10 +220,17 @@ class Console:
 
     async def action(self, op, o, bound, live):
         # No arbitrary URLs, session contents or account credentials accepted.
+        if op == "context_clear":
+            if set(o)!={"id"} or type(o["id"]) is not str or o["id"] not in {k["id"] for k in self.queue.keys()}:
+                raise GateError("key_fields",400)
+            return {"ok":True,"count":self.queue.context.clear("key:"+o["id"])}
         if op == "alerts":
             return {"count": self.health.ack(o.get("id"))}
         if op in ("model_catalog", "model_access"):
-            return self.queue.save_models(op, o)
+            result=self.queue.save_models(op, o)
+            if op=="model_access":
+                self.queue.context.clear(o["subject"])
+            return result
         if op == "key_create":
             if set(o) == {"name", "days", "allowed", "revision"}:
                 if type(o["revision"]) is not int:
@@ -199,6 +251,7 @@ class Console:
             if set(o) != {"enabled"} or type(o["enabled"]) is not bool:
                 raise GateError("key_fields", 400)
             self.queue.set("legacy_key_access", "on" if o["enabled"] else "off")
+            if not o["enabled"]: self.queue.context.clear("master")
         elif op == "profile":
             ref = o.get("ref")
             if not any(ref == a["ref"] for a in await live()):

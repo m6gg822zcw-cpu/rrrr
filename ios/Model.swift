@@ -71,6 +71,8 @@ struct InstallJob: Decodable {
 struct Response: Decodable {
     let job: InstallJob?
     let health: SystemReading?
+    let consoleSession: String?
+    let consoleOrigin: String?
 }
 actor Channel {
     let ssh: RemoteSSH
@@ -149,7 +151,7 @@ actor Channel {
                 if name=="agent", let op=request["op"] as? String, ["start","steer","resume","approve","stop","grant_confirm","grant_revoke"].contains(op) {
                     throw Notice("未收到操作回执。服务器可能已执行，请先刷新授权和会话状态，避免重复提交。")
                 }
-                if name=="deploy", let op=request["action"] as? String, !["health","status"].contains(op) {
+                if name=="deploy", let op=request["action"] as? String, !["health","status","console"].contains(op) {
                     throw Notice("未收到操作回执。请先刷新部署进度，避免重复提交。")
                 }
             }
@@ -263,6 +265,7 @@ struct WebTarget: Identifiable {
     }
     func enterBackground() {
         suspended=true
+        if web != nil { web=nil; tab=0 }
         grantIdentity.cancel()
         unlockContext?.invalidate()
         unlockContext=nil; unlocking=false
@@ -316,6 +319,7 @@ struct WebTarget: Identifiable {
     func open(_ n:Int) {
         guard !locked && !suspended else { return }
         guard let s=active else { edit();return }
+        tab = n == 8 || n == 10 ? 3 : 1
         web=WebTarget(server:s,tab:n)
     }
     func refresh(full:Bool = true, force:Bool = false) async {

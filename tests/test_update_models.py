@@ -93,6 +93,15 @@ class ModelUpdate(unittest.TestCase):
         self.assertNotIn("never-output",self.out.getvalue())
         self.assertNotIn("example.invalid",self.out.getvalue())
 
+    def test_legacy_installer_cannot_treat_current_sources_as_324(self):
+        checkout = Path(__file__).resolve().parents[1]
+        manifest = json.loads((checkout / "manifest.json").read_bytes())
+        self.assertEqual(set(manifest), u.FILES | {"web/index.html"})
+        with patch.object(u, "PACKAGE", checkout):
+            with self.assertRaisesRegex(u.Error, "校验失败"):
+                u.package()
+        self.assertFalse(self.calls)
+
     def test_bad_upgrade_auto_restores_before_and_rechecks(self):
         self.verify.side_effect=[None,u.Error("new check failed"),None]
         with self.assertRaisesRegex(u.Error,"已恢复到操作前"):

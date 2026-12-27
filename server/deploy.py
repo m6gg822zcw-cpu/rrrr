@@ -51,6 +51,7 @@ IMAGE = "ghcr.io/mag1cfall/aistudio2api"
 # A standalone model update does not refresh the iOS deployer's baseline.
 SITE_323 = "730963cc148281b150567be05b8afe983afad8c19cb62833674855317ea97dd9"
 SITE_324 = "7d316c6a86f719093104e1a8fd12de88b2f0044c00d7e2c3a356e0d80e80fcd8"
+SITE_330 = "591478ce970dcd1b5733503d09226c711f483d3164e2a9e09dfe2cfd295a2dbd"
 EDGE_TEMPLATE = "deploy/edge.conf.in"
 # The mobile build contains no site archive. A v1 package can update the 28
 # application files, but cannot introduce a different privileged installer,
@@ -627,7 +628,7 @@ def known_release(location,hashes):
     # A workbench publish never grants the resulting code the release stamp.
     # Only a previously verified upload (or one of the two legacy releases)
     # can be replaced by an automatic package upgrade.
-    if fingerprint(hashes) in (SITE_323,SITE_324):
+    if fingerprint(hashes) in (SITE_323,SITE_324,SITE_330):
         return True
     record=location/"official.json"
     return record.is_file() and json.loads(read_at(location,"official.json",16000))==hashes
@@ -748,6 +749,8 @@ def package_files(blob,expected):
     version=site_version(files["operations.py"])
     require(version>=(3,2,4) and manifest["version"]==".".join(map(str,version)),
             "部署包声明版本与站点代码不符，或版本过旧")
+    require(version!=(3,3,0) or fingerprint({k:hashes[k] for k in APP})==SITE_330,
+            "3.3.0 网关内容与发布版本不符")
     require(version!=(3,2,4) or fingerprint({k:hashes[k] for k in APP})==SITE_324,
             "3.2.4 网关内容与发布版本不符")
     require(b"q.model_grant(" in files["gateway.py"] and b"model_grants" in files["dispatch.py"]
@@ -1245,11 +1248,69 @@ def kickoff(q):
             shutil.rmtree(folder,ignore_errors=True)
             raise
 
+def local_console_login(host,port,origin,body):
+    """Use the existing site's login endpoint over verified loopback TLS only."""
+    import http.client
+    from http.cookies import SimpleCookie
+    ctx=ssl.create_default_context()
+    with socket.create_connection(("127.0.0.1",port),timeout=10) as tcp,ctx.wrap_socket(tcp,server_hostname=host) as sock:
+        head=("POST /api/auth/login HTTP/1.1\r\nHost: "+origin[8:]+"\r\nOrigin: "+origin+
+              "\r\nX-Yundu: 1\r\nContent-Type: application/json\r\nAccept: application/json\r\nContent-Length: "+
+              str(len(body))+"\r\nConnection: close\r\n\r\n")
+        sock.sendall(head.encode("ascii")+body)
+        with http.client.HTTPResponse(sock) as r:
+            r.begin()
+            require(r.status!=429,"管理登录过于频繁，请稍后再验证")
+            require(r.status==200,"管理会话未建立，请核对站点状态与本机管理配置")
+            cookies=r.headers.get_all("Set-Cookie") or []
+            require(len(cookies)==1,"未取得唯一管理会话")
+            cookie=SimpleCookie(cookies[0]).get("aistudio_admin")
+            raw=r.read(32769)
+            require(len(raw)<=32768,"管理会话响应过大")
+            data=json.loads(raw)
+            require(isinstance(data,dict) and data.get("enabled") is True and data.get("authenticated") is True and
+                    cookie is not None and cookie["secure"] and cookie["httponly"] and cookie["path"]=="/api"
+                    and not cookie["domain"] and re.fullmatch("[A-Za-z0-9_-]{16,192}",cookie.value),
+                    "管理端未返回有效的受保护会话")
+            return cookie.value
+
+def console_session(q):
+    # Only an authenticated SSH administrator can invoke this local action.
+    # No HTTP token issuer, no disk-backed ticket and no password in the reply.
+    require(set(q)<={"action","site","origin"},"管理会话请求无效")
+    site=discover(q)
+    require(site and site.resolve()==site,"没有找到云渡站点，请先检查连接和部署目录")
+    cfg=settings(site)
+    host,port,origin=normalize(cfg.get("ORIGIN",""))
+    require(normalize(q.get("origin",""))[2]==origin and str(port)==cfg.get("PORT"),
+            "网页地址与站点配置不一致，已停止验证。请核对 HTTPS 地址和端口")
+    try:
+        conf={}
+        for row in read_at(site,"studio-data/.env",128000).decode().splitlines():
+            k,sep,v=row.partition("=")
+            if sep and k in ("ADMIN_USERNAME","ADMIN_PASSWORD","ADMIN_AUTH_ENABLED"):
+                require(k not in conf,"站点管理配置重复，请核对")
+                v=v.strip()
+                if len(v)>=2 and v[0]==v[-1] and v[0] in ("'",'"'):
+                    v=v[1:-1]
+                conf[k]=v
+        require(conf.get("ADMIN_AUTH_ENABLED","").lower()=="true" and
+                0<len(conf.get("ADMIN_USERNAME",""))<=160 and 0<len(conf.get("ADMIN_PASSWORD",""))<=512,
+                "未找到已启用的管理配置。请检查当前站点的管理登录设置")
+        body=encode(dict(username=conf["ADMIN_USERNAME"],password=conf["ADMIN_PASSWORD"],remember=False))
+        token=local_console_login(host,port,origin,body)
+        return dict(ok=True,consoleSession=token,consoleOrigin=origin)
+    except Fault:
+        raise
+    except Exception:
+        raise Fault("未能安全连接本机管理入口，请检查 HTTPS 证书、管理配置或网关状态") from None
+
+
 def request(q):
     require(isinstance(q,dict),"请求无效")
     if q.get("action")=="status":
         return dict(ok=True,job=current_job())
-    require(q.get("action")=="health" or q.get("action") in ACTIONS,"未知部署操作")
+    require(q.get("action") in ("health","console") or q.get("action") in ACTIONS,"未知部署操作")
     pw=q.pop("sudoPassword","") or ""
     if os.getuid():
         require(isinstance(pw,str) and not any(c in pw for c in "\n\r\x00"),"sudo 密码格式错误")
@@ -1258,6 +1319,8 @@ def request(q):
         data=((pw+"\n").encode() if pw else b"")+encode(q)
         result=run(*args,stdin=data,timeout=55,error="请检查 sudo 管理权限及密码")
         return json.loads(result)
+    if q.get("action")=="console":
+        return console_session(q)
     if q.get("action")=="health":
         return dict(ok=True,health=health(discover(q)),job=current_job())
     return kickoff(q)
