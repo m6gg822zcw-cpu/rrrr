@@ -12,6 +12,13 @@ final class GrantConsentTests: XCTestCase {
         app.launch()
         XCTAssertTrue(app.wait(for: .runningForeground, timeout: 15))
 
+        // Warm up XCTest before the fixture opens the first grant panel.
+        // Both real buttons must still be disabled before becoming tappable.
+        let begin = app.buttons["workbench.grant.start"].firstMatch
+        XCTAssertTrue(begin.waitForExistence(timeout: 30))
+        XCTAssertTrue(begin.isHittable)
+        begin.tap()
+
         // Resolve the accessibility query every time. The first sheet can
         // disappear and be replaced between two observations.
         let confirm = app.buttons["workbench.long.confirm"].firstMatch

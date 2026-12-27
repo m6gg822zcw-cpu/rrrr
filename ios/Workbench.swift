@@ -219,6 +219,7 @@ struct Workbench: View {
     @State private var rememberSelection = true
     #if targetEnvironment(simulator) && YUNDU_NAVIGATION_TEST
     @State private var grantCheckPassed = false
+    @State private var grantCheckArmed = false
     #endif
     @State private var historyFilter = false
     @State private var promptFilter = ""
@@ -274,12 +275,18 @@ struct Workbench: View {
         .privacySensitive()
         #if targetEnvironment(simulator) && YUNDU_NAVIGATION_TEST
         .overlay {
-            if grantCheckPassed && GrantFixture.manual {
+            if GrantFixture.manual && GrantFixture.enabled && hub.active == GrantFixture.host && !grantCheckArmed {
+                // Wait for the first accessibility snapshot before presenting the
+                // real five-second countdown. A cold CI launch can take longer.
+                Button("开始离线授权验收") { grantCheckArmed = true }
+                    .buttonStyle(.borderedProminent)
+                    .accessibilityIdentifier("workbench.grant.start")
+            } else if grantCheckPassed && GrantFixture.manual {
                 Text("授权验证通过").accessibilityIdentifier("workbench.grant.passed")
             }
         }
-        .task {
-            if GrantFixture.enabled && hub.active == GrantFixture.host {
+        .task(id: grantCheckArmed) {
+            if GrantFixture.enabled && hub.active == GrantFixture.host && (!GrantFixture.manual || grantCheckArmed) {
                 await checkGrantFlow()
             }
         }
