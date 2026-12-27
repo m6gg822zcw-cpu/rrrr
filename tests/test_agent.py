@@ -132,6 +132,25 @@ class InboxTests(unittest.TestCase):
             (self.root/".codex/auth.json").symlink_to("/etc/passwd")
             self.assertRaises(agent.SafeError,agent.isolate,self.root/"workspace",self.root,["test"])
 
+    def test_history_survives_legacy_write_after_downgrade(self):
+        store = agent.Store(self.root)
+        tid=store.start("full","demo","high","inspect","","thread",5)
+        store.change(tid,"completed")
+        store.db.close()
+        # The unmodified 4.0 worker inserts ten positional fields.
+        old_id=identifier()
+        db=sqlite3.connect(self.root/"history.db")
+        db.execute("INSERT INTO task VALUES(?,?,?,?,?,?,?,?,?,?)",
+                   (old_id,"completed","old work","write","demo","low",22,"thread2","",""))
+        db.commit()
+        db.close()
+        store=agent.Store(self.root)
+        self.assertEqual(store.record(old_id)["minutes"],0)
+        self.assertEqual(store.record(tid)["minutes"],5)
+        self.assertIsNone(store.record(tid)["expires"])
+        self.assertEqual(len(store.history()),2)
+        store.db.close()
+
     def test_legacy_history_migration(self):
         tid=identifier()
         db=sqlite3.connect(self.root/"history.db")

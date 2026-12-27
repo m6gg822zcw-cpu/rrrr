@@ -392,13 +392,16 @@ class Store:
         CREATE TABLE IF NOT EXISTS event(
           seq INTEGER PRIMARY KEY AUTOINCREMENT, task TEXT, kind TEXT, text TEXT);
         CREATE INDEX IF NOT EXISTS trace ON event(task,seq);
+        CREATE TABLE IF NOT EXISTS task_access(
+          task_id TEXT PRIMARY KEY, minutes INTEGER NOT NULL, expires INTEGER);
         """)
         with self.db:
+            # 4.0 writes ten positional values. Preserve that exact schema so a
+            # failed update can return to the old worker without losing writes.
             columns = {row["name"] for row in self.db.execute("PRAGMA table_info(task)")}
-            if "minutes" not in columns:
-                self.db.execute("ALTER TABLE task ADD COLUMN minutes INTEGER NOT NULL DEFAULT 0")
-            if "expires" not in columns:
-                self.db.execute("ALTER TABLE task ADD COLUMN expires INTEGER")
+            if {"minutes","expires"} <= columns:
+                # Also accept data made by pre-release builds, without dropping columns.
+                self.db.execute("INSERT OR IGNORE INTO task_access SELECT id,minutes,expires FROM task WHERE mode='full'")
             for row in self.db.execute("SELECT id FROM task WHERE state IN ('approval','running','queued')").fetchall():
                 self.change(row["id"], "failed")
                 self.log(row["id"], "error", "服务已重启，原任务未自动重发。可继续现有会话。")
@@ -407,11 +410,15 @@ class Store:
         require(isinstance(tid, str) and UUID.fullmatch(tid), "任务编号无效。")
         row = self.db.execute("SELECT * FROM task WHERE id=?", (tid,)).fetchone()
         require(row, "未找到该任务。")
-        return dict(row)
+        data = dict(row)
+        grant = self.db.execute("SELECT minutes,expires FROM task_access WHERE task_id=?", (tid,)).fetchone() if row["mode"]=="full" else None
+        data.update(minutes=grant["minutes"] if grant else 0, expires=grant["expires"] if grant else None)
+        return data
 
     def change(self, tid, state, expires=None):
         with self.db:
-            self.db.execute("UPDATE task SET state=?,nonce=NULL,expires=? WHERE id=?", (state,expires,tid))
+            self.db.execute("UPDATE task SET state=?,nonce=NULL WHERE id=?", (state,tid))
+            self.db.execute("UPDATE task_access SET expires=? WHERE task_id=?", (expires,tid))
 
     def log(self, tid, kind, text):
         text = clean(text, MAX_PROMPT + 4096 if kind in ("user","message") else 4096)
@@ -427,13 +434,16 @@ class Store:
         now = int(time.time())
         expires = now + CONFIRM_SECONDS if mode == "full" else None
         with self.db:
-            self.db.execute("INSERT INTO task(id,state,title,mode,model,effort,created,thread,project,nonce,minutes,expires) "
-                            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+            self.db.execute("INSERT INTO task(id,state,title,mode,model,effort,created,thread,project,nonce) "
+                            "VALUES(?,?,?,?,?,?,?,?,?,?)",
                 (tid, "approval" if waiting else "queued", clean(prompt,64).split("\n")[0],
-                 mode,model,effort,now,thread,project,nonce,minutes,expires))
+                 mode,model,effort,now,thread,project,nonce))
+            if mode == "full":
+                self.db.execute("INSERT INTO task_access(task_id,minutes,expires) VALUES(?,?,?)", (tid,minutes,expires))
             self.db.execute("DELETE FROM task WHERE state NOT IN ('approval','running','queued') "
                             "AND rowid NOT IN (SELECT rowid FROM task ORDER BY rowid DESC LIMIT 160)")
             self.db.execute("DELETE FROM event WHERE task NOT IN (SELECT id FROM task)")
+            self.db.execute("DELETE FROM task_access WHERE task_id NOT IN (SELECT id FROM task)")
             self.log(tid, "user", prompt)
         return tid
 
