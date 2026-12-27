@@ -152,7 +152,7 @@ private struct ConsoleRoute: Hashable {
     }
 
     init?(id: UUID, origin: String, tab: Int) {
-        guard Self.valid(id), (0...9).contains(tab),
+        guard Self.valid(id), (0...10).contains(tab),
               let base = URL(string: origin, encodingInvalidCharacters: false),
               base.scheme?.lowercased() == "https", let host = base.host, !host.isEmpty,
               base.user == nil, base.password == nil, base.query == nil, base.fragment == nil,
@@ -291,7 +291,7 @@ private struct ConsolePage: UIViewRepresentable {
             let script = """
             if (window !== window.top || location.origin !== new URL(entry).origin ||
                 !['/nebula/', '/nebula/index.html'].includes(location.pathname) ||
-                !Number.isInteger(targetTab) || targetTab < 0 || targetTab > 9 ||
+                !Number.isInteger(targetTab) || targetTab < 0 || targetTab > 10 ||
                 typeof window.go !== 'function' || !document.body) return false;
             let done = false;
             const observer = new MutationObserver(routeIfReady);
@@ -301,7 +301,14 @@ private struct ConsolePage: UIViewRepresentable {
                   !/^[0-9]$/.test(document.body.dataset.page)) return;
               done = true;
               observer.disconnect();
-              window.go(targetTab);
+              window.go(targetTab === 10 ? 8 : targetTab);
+              if (targetTab === 10) {
+                const trigger = document.querySelector('main [data-do="modelCatalog"]');
+                if (trigger) trigger.click();
+                else if (typeof window.toast === 'function') {
+                  window.toast('请先在部署与备份中更新网关至 3.2.4，再进入密钥页');
+                }
+              }
             }
             observer.observe(document.body, {attributes: true, attributeFilter: ['data-page']});
             routeIfReady();

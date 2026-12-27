@@ -63,9 +63,10 @@ def main():
     assert job["state"]=="done"
     health=rpc("deploy",action="health")["health"]
     print(health["codex"],"Bridge",health["bridge"],flush=True)
-    assert health["bridge"]=="4.1" and health["codex"]
+    assert health["bridge"]=="4.2" and health["codex"]
     info=rpc("agent",op="status")
-    assert info["installed"] and info["apiVersion"]=="4.1" and info["fullAccess"]
+    assert info["installed"] and info["apiVersion"]=="4.2" and info["fullAccess"]
+    assert info["persistentSupported"] and not info["persistentId"]
     assert not info["authenticated"] and not rpc("agent",op="history")["tasks"]
     subprocess.run(["sudo","install","-m","0644",__file__,str(LIB/"smoke.py")],check=True)
     subprocess.run(["sudo","systemd-run","--quiet","--wait","--pipe","--collect",

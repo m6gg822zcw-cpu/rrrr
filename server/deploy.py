@@ -46,6 +46,13 @@ APP = frozenset(["account_routes.py","route_lock.py","native.py","egress.py","pr
                 ["web/"+x for x in ("app.js","viewer.js","index.html","egress.js","boot.js","design.css",
                  "viewer.css","egress.css","icon.png","moon.png","moon.webp","icon.svg","tide.svg","app.webmanifest")])
 IMAGE = "ghcr.io/mag1cfall/aistudio2api"
+# Stable fingerprints of the sorted APP checksum map, excluding all host settings.
+# A standalone model update does not refresh the iOS deployer's baseline.
+SITE_323 = "730963cc148281b150567be05b8afe983afad8c19cb62833674855317ea97dd9"
+SITE_324 = "7d316c6a86f719093104e1a8fd12de88b2f0044c00d7e2c3a356e0d80e80fcd8"
+EDGE_TEMPLATE = "deploy/edge.conf.in"
+OLD_MODELS = b'    location ~ "^/v1(beta)?/models/[a-zA-Z0-9][a-zA-Z0-9._()-]{0,151}(:(generateContent|streamGenerateContent|countTokens))?$" {'
+NEW_MODELS = br'    location ~ "^/v1(beta)?/models/[a-zA-Z0-9\\x80-\\xff][a-zA-Z0-9._()\\x80-\\xff-]{0,191}(:(generateContent|streamGenerateContent|countTokens))?$" {'
 JOB = {}
 class Fault(Exception):
     pass
@@ -257,7 +264,7 @@ def health(p):
     return info
 
 def fetch(url,limit=1500000):
-    headers={"User-Agent":"YunduInstaller/4.1","Accept":"*/*"}
+    headers={"User-Agent":"YunduInstaller/4.2","Accept":"*/*"}
     try:
         opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
         with opener.open(urllib.request.Request(url,headers=headers),timeout=120) as r:
@@ -320,7 +327,7 @@ def install_binary():
     run(COD,"--version",error="Codex 安装验证失败")
 
 SERVICE="""[Unit]
-Description=Yundu 4.1 private Codex workbench
+Description=Yundu 4.2 private Codex workbench
 After=network-online.target
 
 [Service]
@@ -372,8 +379,8 @@ def setup_codex(agent,site):
         apt("ca-certificates","git","bubblewrap",*(["sudo"] if UID else []))
     install_binary()
     entry=account()
-    require(b"--serve" in agent and b"--worker" in agent and b'VERSION = "4.1"' in agent,
-            "工作台组件版本不匹配，请使用 4.1 客户端重新连接")
+    require(b"--serve" in agent and b"--worker" in agent and b'VERSION = "4.2"' in agent,
+            "工作台组件版本不匹配，请使用 4.2 客户端重新连接")
     compile(agent,"agent.py","exec")
     LIB.mkdir(parents=True,exist_ok=True,mode=0o755)
     LIB.chmod(0o755)
@@ -437,6 +444,45 @@ def code(folder,owner=None):
 def store(site):
     return ROOT/("web-"+digest(str(site).encode())[:24])
 
+def fingerprint(hashes):
+    return digest(encode(dict(sorted(hashes.items()))))
+
+def refresh_models(site,previous,files,entry):
+    """Refresh unchanged working files after an official 3.2.3 -> 3.2.4 upgrade."""
+    current=hash_map(files)
+    if fingerprint(previous)!=SITE_323 or fingerprint(current)!=SITE_324:
+        return
+    location=store(site)
+    # Keep local edits and stop a stale draft from rolling back model permissions.
+    # The worker rechecks its input immediately before replacing the file.
+    cmd="""import hashlib,os,pathlib,sys,tempfile
+p=pathlib.Path(sys.argv[1])
+data=sys.stdin.buffer.read()
+with tempfile.NamedTemporaryFile(dir=p.parent,delete=False) as f:
+    f.write(data)
+try:
+    if (p.resolve()==p and p.is_file() and p.stat().st_size<=16000000 and
+            hashlib.sha256(p.read_bytes()).hexdigest()==sys.argv[2]):
+        os.replace(f.name,p)
+finally:
+    pathlib.Path(f.name).unlink(missing_ok=True)
+"""
+    unresolved={}
+    for name in sorted(APP):
+        if current[name]==previous[name]:
+            continue
+        working=digest(read_at(WORK,name,owner=entry.pw_uid))
+        if working==previous[name]:
+            as_worker("/usr/bin/python3","-I","-c",cmd,WORK/name,working,stdin=files[name],required=False)
+            working=digest(read_at(WORK,name,owner=entry.pw_uid))
+        if working!=current[name]:
+            unresolved[name]=working
+    atomic(location/"workspace-stale.json",encode(unresolved))
+    atomic(location/"official.json",encode(current))
+    atomic(location/"baseline.json",encode(current))
+    if unresolved:
+        report(JOB.get("progress",50),"工作副本有旧版改动，已保留。发布前请合并 "+"、".join(unresolved))
+
 def seed(site,entry):
     # File creation under the workspace always occurs as its unprivileged owner.
     files=code(site)
@@ -445,6 +491,8 @@ def seed(site,entry):
     require(not binding.exists() or binding.read_bytes()==str(site).encode(),
             "此工作台已连接另一站点，请先核实目录，避免混用代码")
     if base.exists() and all((WORK/k).is_file() for k in APP):
+        if binding.exists():
+            refresh_models(site,json.loads(base.read_bytes()),files,entry)
         return
     if not base.exists():
         for k in sorted(APP):
@@ -665,6 +713,9 @@ def snapshot(site):
         # restore state databases or credentials and cannot erase newer data.
         for n in ("compose.yaml",".env","edge.conf","Dockerfile",".dockerignore","requirements.txt"):
             atomic(folder/n,read_at(site,n))
+        if (site/EDGE_TEMPLATE).is_file():
+            (folder/"deploy").mkdir(mode=0o700)
+            atomic(folder/EDGE_TEMPLATE,read_at(site,EDGE_TEMPLATE))
         for dirname in ("state","egress-state","private","studio-data"):
             root=site/dirname
             if not root.is_dir() or root.is_symlink():
@@ -697,18 +748,54 @@ def validate(source):
     require(b"native" in source["gateway.py"] and b"route_guard" in source["account_routes.py"]
             and b"proxy_changed" in source["egress.py"],"缺少原有住宅出口保护组件，未发布")
 
+def model_rule(data):
+    rules=[line for line in data.splitlines() if b"/v1(beta)?/models/" in line]
+    require(len(rules)==1 and rules[0] in (OLD_MODELS,NEW_MODELS) and data.count(rules[0])==1,
+            "Nginx 模型路径存在定制，请先合并该条规则，原站未变更")
+    return rules[0]
+
+def model_routes(site,old,new,backup=None):
+    # Only change a known location matcher. Never substitute a host, certificate,
+    # access rule or any other production setting from a bundle or snapshot.
+    for name in ("edge.conf",EDGE_TEMPLATE):
+        old[name]=read_at(site,name)
+        existing=model_rule(old[name])
+        desired=model_rule(read_at(backup,name)) if backup else NEW_MODELS
+        new[name]=old[name].replace(existing,desired)
+
+def protect_models(site,old,new):
+    if b"q.model_grant(" not in old["gateway.py"]:
+        return
+    if (b"q.model_grant(" in new["gateway.py"] and b"model_grants" in new["dispatch.py"]
+            and b"visible_catalog(" in new["native.py"]):
+        return
+    db=site/"state/dispatch.sqlite"
+    require(db.resolve()==db and db.is_file(),"无法确认模型授权状态，已停止回退")
+    with contextlib.closing(sqlite3.connect(db.as_uri()+"?mode=ro",uri=True)) as c:
+        c.execute("BEGIN")
+        require(c.execute("SELECT catalog FROM model_catalog WHERE id=1").fetchone()==("[]",)
+                and not c.execute("SELECT 1 FROM model_grants LIMIT 1").fetchone(),
+                "旧网关无法执行当前模型限制，已停止回退，请先核对模型授权")
+
 def switch(site,before,after):
     touched=[x for x in before if before[x]!=after[x]]
-    python=any(x.endswith(".py") for x in touched)
+    services=[]
+    if any(x.endswith(".py") for x in touched):
+        if set(touched) & {"egress.py","route_lock.py","proxy_transport.py"}:
+            services.append("egress")
+        services.append("console")
     def apply(batch):
         for name in touched:
             p=site/name
             info=p.lstat()
             require(stat.S_ISREG(info.st_mode),"目标文件类型变化，已停止")
             atomic(p,batch[name],stat.S_IMODE(info.st_mode)&0o777,(info.st_uid,info.st_gid))
-        if python:
-            dc(site,"build","egress","console",timeout=850)
-            dc(site,"up","-d","--no-build","--no-deps","--force-recreate","egress","console",timeout=180)
+        if services:
+            dc(site,"build",*services,timeout=850)
+        # edge.conf is a single-file bind mount. Recreate to see an atomic rename.
+        restart=services+(["edge"] if "edge.conf" in touched else [])
+        if restart:
+            dc(site,"up","-d","--no-build","--no-deps","--pull","never","--force-recreate",*restart,timeout=180)
         verify(site)
     try:
         apply(after)
@@ -718,41 +805,80 @@ def switch(site,before,after):
         except Exception:
             raise Fault("发布未通过，回退验证也失败，请保留备份并核对运行容器") from None
         raise Fault("发布验证未通过，已恢复原代码并复验") from None
-    atomic(store(site)/"baseline.json",encode(hash_map(after)))
 
 def change(site,q,archive):
+    # Coordinate with the standalone installer which holds the same directory lock.
+    fd=os.open(site,os.O_DIRECTORY|os.O_RDONLY|os.O_NOFOLLOW)
+    try:
+        try:
+            fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Fault("其他升级任务正在操作此站点，请稍后重试") from None
+        return change_locked(site,q,archive)
+    finally:
+        os.close(fd)
+
+def change_locked(site,q,archive):
     old=code(site)
     act=q["action"]
     loc=store(site)
+    before=hash_map(old)
+    baseline=loc/"baseline.json"
+    previous=json.loads(baseline.read_bytes()) if baseline.is_file() else {}
+    pending=loc/"workspace-stale.json"
+    linked=(ROOT/"workspace-site").is_file() and (ROOT/"workspace-site").read_bytes()==str(site).encode()
     if act=="rollback":
         require((loc/"current").exists(),"还没有这个站点的代码备份")
         suffix=(loc/"current").read_text()
         require(re.fullmatch("snapshot-[0-9a-f]{32}",suffix),"备份标记异常")
         new=code(loc/suffix)
+        if (loc/suffix/EDGE_TEMPLATE).is_file() and fingerprint(before)==SITE_324 and fingerprint(hash_map(new))==SITE_323:
+            model_routes(site,old,new,loc/suffix)
     else:
-        require((loc/"baseline.json").is_file() and json.loads((loc/"baseline.json").read_bytes())==hash_map(old),
-                "生产代码与基线不一致，请先在服务器核对定制修改")
         if act=="publish":
-            require((ROOT/"workspace-site").read_bytes()==str(site).encode(),"工作副本与目标站点不匹配")
+            require(previous==before,"生产代码与基线不一致，请先更新工作台并核对定制修改")
+            require(linked,"工作副本与目标站点不匹配")
             new=code(WORK,pwd.getpwnam(USER).pw_uid)
+            if pending.is_file():
+                stale=json.loads(pending.read_bytes())
+                conflicts=[name for name,value in stale.items() if digest(new[name])==value and new[name]!=old[name]]
+                require(not conflicts,"请先合并工作副本的旧版改动 "+"、".join(conflicts))
         else:
             with tempfile.TemporaryDirectory() as td:
                 unpack(archive,Path(td),q["sha256"])
                 new=code(Path(td))
-            if old!=new:
-                require((loc/"official.json").exists() and json.loads((loc/"official.json").read_bytes())==hash_map(old),
-                        "现有源码有本地定制，请先人工合并，已保留原站")
-    validate(new)
-    if old==new:
+            require(fingerprint(before) in (SITE_323,SITE_324) and fingerprint(hash_map(new))==SITE_324,
+                    "现有源码有本地定制或版本不匹配，请先人工合并，已保留原站")
+            model_routes(site,old,new)
+    target={k:new[k] for k in sorted(APP)}
+    validate(target)
+    protect_models(site,old,target)
+    changed=old!=new
+    if changed:
+        report(50,"保存现有代码及数据备份")
+        snapshot(site)
+        require(all(read_at(site,k)==v for k,v in old.items()),"站点内容在备份时变化，已停止")
+        report(72,"发布经确认的文件并进行 HTTPS 验收")
+        switch(site,old,new)
+    elif act!="upgrade":
         return "源码一致，无需替换"
-    report(50,"保存现有代码及数据备份")
-    snapshot(site)
-    require(code(site)==old,"站点内容在备份时变化，已停止")
-    report(72,"发布经确认的文件并进行 HTTPS 验收")
-    switch(site,old,new)
+    else:
+        verify(site)
     if act=="upgrade":
-        atomic(loc/"official.json",encode(hash_map(new)))
-    return "代码发布完成，现有账号、配置与数据保留"
+        loc.mkdir(exist_ok=True,mode=0o700)
+        atomic(loc/"official.json",encode(hash_map(target)))
+        if linked and fingerprint(previous)==SITE_323:
+            try:
+                refresh_models(site,previous,target,pwd.getpwnam(USER))
+            except (OSError,Fault,KeyError):
+                return "网关已更新，工作副本未同步。请更新工作台并核对副本后再发布"
+        elif linked and previous!=before:
+            return "网关版本已核对，请先合并工作台旧版改动后再发布"
+    if linked:
+        atomic(baseline,encode(hash_map(target)))
+    if act=="publish":
+        pending.unlink(missing_ok=True)
+    return "代码发布完成，现有账号、配置与数据保留" if changed else "源码一致，入口验证通过"
 
 def process(q,folder):
     action=q["action"]

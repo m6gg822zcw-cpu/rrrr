@@ -144,8 +144,8 @@ actor Channel {
                 _ = try? await ssh.run("cd \"$HOME\" && rm -f \(inbox)")
             }
             if !closed && !Task.isCancelled {
-                if name=="agent", let op=request["op"] as? String, ["start","steer","resume","approve","stop"].contains(op) {
-                    throw Notice("未收到操作回执。服务器可能已执行，请先核对会话与历史，避免重复提交。")
+                if name=="agent", let op=request["op"] as? String, ["start","steer","resume","approve","stop","grant_confirm","grant_revoke"].contains(op) {
+                    throw Notice("未收到操作回执。服务器可能已执行，请先刷新授权和会话状态，避免重复提交。")
                 }
                 if name=="deploy", let op=request["action"] as? String, !["health","status"].contains(op) {
                     throw Notice("未收到操作回执。请先刷新部署进度，避免重复提交。")
@@ -275,6 +275,7 @@ struct WebTarget: Identifiable {
         if selected==s.id { pick(servers.first) }
         persist()
         UserDefaults.standard.removeObject(forKey:"yundu.codex.selection." + s.id.uuidString)
+        await Vault.shared.removeGrant(s.id)
         await Vault.shared.remove(s.id)
         await WebConsole.clear(id:s.id)
     }

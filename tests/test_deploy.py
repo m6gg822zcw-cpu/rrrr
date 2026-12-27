@@ -67,8 +67,10 @@ class Deploy(unittest.TestCase):
             worker=self.base/"agent.py"
             worker.write_text("import os")
             self.assertEqual(d.installed_version(), "4.0")
-            worker.write_bytes((SHIP/"server/agent.py").read_bytes())
+            worker.write_text('VERSION = "4.1"')
             self.assertEqual(d.installed_version(), "4.1")
+            worker.write_bytes((SHIP/"server/agent.py").read_bytes())
+            self.assertEqual(d.installed_version(), "4.2")
 
     def test_failed_worker_upgrade_restores_previous_program_and_unit(self):
         worker=self.base/"agent.py"
@@ -163,6 +165,105 @@ class Deploy(unittest.TestCase):
             self.assertEqual(verify.call_count,2)
         self.assertEqual(d.code(self.site),old)
         self.assertEqual((self.site/"private/tavo").read_text(),"private_value")
+
+    def test_model_release_matches_manifest_and_gateway_rules(self):
+        actual=d.hash_map(d.code(SHIP/"site"))
+        self.assertEqual(d.fingerprint(actual),d.SITE_324)
+        manifest=json.loads((SHIP/"manifest.json").read_bytes())
+        for name,values in manifest.items():
+            self.assertEqual(d.digest((SHIP/"site"/name).read_bytes()),values["new"])
+            if name in actual:
+                actual[name]=values["old"]
+        self.assertEqual(d.fingerprint(actual),d.SITE_323)
+        self.assertEqual(d.model_rule((SHIP/"site"/d.EDGE_TEMPLATE).read_bytes()),d.NEW_MODELS)
+
+    def legacy(self):
+        self.mock_site()
+        d.JOB.update(id=uuid.uuid4().hex,action="upgrade",logs=[])
+        previous=(self.site/d.EDGE_TEMPLATE).read_bytes().replace(d.NEW_MODELS,d.OLD_MODELS)
+        (self.site/d.EDGE_TEMPLATE).write_bytes(previous)
+        edge=b"# keep custom host directives\n"+previous.replace(b"__HOST__",b"example.com:8443")
+        (self.site/"edge.conf").write_bytes(edge)
+        (self.site/"operations.py").write_text('release="3.2.3"\n')
+        (self.site/"gateway.py").write_text("# 3.2.3\n")
+        (self.site/"web/index.html").write_text("3.2.3")
+        code=d.code(self.site)
+        for name,data in code.items():
+            path=d.WORK/name
+            path.parent.mkdir(parents=True,exist_ok=True)
+            path.write_bytes(data)
+        loc=d.store(self.site)
+        loc.mkdir()
+        (loc/"baseline.json").write_bytes(d.encode(d.hash_map(code)))
+        (d.ROOT/"workspace-site").write_text(str(self.site))
+        def mirror(*args,stdin=None,**kw):
+            subprocess.run([sys.executable,*args[1:]],input=stdin,check=True,timeout=5)
+        for override in (
+                patch.object(d,"SITE_323",d.fingerprint(d.hash_map(code))),
+                patch.object(d.pwd,"getpwnam",return_value=d.pwd.getpwuid(os.getuid())),
+                patch.object(d,"as_worker",side_effect=mirror),patch.object(d,"validate")):
+            override.start()
+            self.addCleanup(override.stop)
+        return edge
+
+    def test_upgrade_existing_and_reapply_preserve_custom_edge(self):
+        edge=self.legacy()
+        blob=archive()
+        req=dict(action="upgrade",sha256=d.digest(blob))
+        with patch.object(d,"verify"),patch.object(d,"dc") as dc:
+            d.change(self.site,req,blob)
+            dc.assert_any_call(self.site,"build","console",timeout=850)
+            self.assertTrue(any("edge" in call.args and "console" in call.args for call in dc.call_args_list))
+            self.assertTrue(all("egress" not in call.args for call in dc.call_args_list))
+            self.assertEqual((self.site/"edge.conf").read_bytes(),edge.replace(d.OLD_MODELS,d.NEW_MODELS))
+            self.assertEqual(d.code(self.site),d.code(d.WORK))
+            self.assertEqual(d.code(self.site),d.code(SHIP/"site"))
+            self.assertEqual((self.site/"private/tavo").read_text(),"private_value")
+            dc.reset_mock()
+            d.change(self.site,req,blob)
+            dc.assert_not_called()
+            db=sqlite3.connect(self.site/"state/dispatch.sqlite")
+            try:
+                db.executescript("CREATE TABLE model_catalog(id,catalog);INSERT INTO model_catalog VALUES(1,'[]');"
+                                 "CREATE TABLE model_grants(subject);INSERT INTO model_grants VALUES('key:mock');")
+                with self.assertRaisesRegex(d.Fault,"限制"):
+                    d.change(self.site,dict(action="rollback"),None)
+                db.execute("DELETE FROM model_grants")
+                db.commit()
+            finally:
+                db.close()
+            d.change(self.site,dict(action="rollback"),None)
+            self.assertEqual((self.site/"edge.conf").read_bytes(),edge)
+            self.assertEqual(d.model_rule((self.site/d.EDGE_TEMPLATE).read_bytes()),d.OLD_MODELS)
+
+    def test_standalone_update_keeps_edited_drafts_and_blocks_stale_publish(self):
+        self.legacy()
+        draft=d.WORK/"web/index.html"
+        draft.write_text("old custom draft")
+        shutil.copytree(SHIP/"site",self.site,dirs_exist_ok=True)
+        d.seed(self.site,d.pwd.getpwuid(os.getuid()))
+        self.assertEqual(draft.read_text(),"old custom draft")
+        self.assertEqual((d.WORK/"operations.py").read_bytes(),(self.site/"operations.py").read_bytes())
+        self.assertEqual(json.loads((d.store(self.site)/"baseline.json").read_bytes()),d.hash_map(d.code(self.site)))
+        with self.assertRaisesRegex(d.Fault,"先合并"):
+            d.change(self.site,dict(action="publish"),None)
+
+    def test_upgrade_rejects_custom_regex_and_failure_restores_edge_and_code(self):
+        edge=self.legacy()
+        code=d.code(self.site)
+        blob=archive()
+        req=dict(action="upgrade",sha256=d.digest(blob))
+        (self.site/"edge.conf").write_bytes(edge.replace(d.OLD_MODELS,b"# edited"))
+        with self.assertRaisesRegex(d.Fault,"模型路径"):
+            d.change(self.site,req,blob)
+        self.assertEqual(d.code(self.site),code)
+        (self.site/"edge.conf").write_bytes(edge)
+        with patch.object(d,"verify",side_effect=[d.Fault("bad"),None]),patch.object(d,"dc"):
+            with self.assertRaisesRegex(d.Fault,"已恢复"):
+                d.change(self.site,req,blob)
+        self.assertEqual((self.site/"edge.conf").read_bytes(),edge)
+        self.assertEqual(d.code(self.site),code)
+        self.assertEqual(d.code(d.WORK),code)
 
     def test_stale_job_recovers_after_reboot(self):
         d.ROOT.mkdir()

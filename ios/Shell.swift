@@ -127,6 +127,22 @@ struct Console:View {
         do {
             try FileManager.default.createDirectory(at:path.deletingLastPathComponent(),withIntermediateDirectories:true)
             try mark("launching")
+            var timer = GrantCountdown()
+            let start = ContinuousClock.now
+            timer.restart(at: start)
+            guard timer.remaining(at: start) == 5,
+                  timer.remaining(at: start.advanced(by: .milliseconds(4999))) == 1,
+                  timer.remaining(at: start.advanced(by: .seconds(5))) == 0 else {
+                try mark("countdown-failed"); return
+            }
+            timer.restart(at: nil)
+            guard timer.remaining(at: start.advanced(by: .seconds(10))) == 5 else {
+                try mark("countdown-reset-failed"); return
+            }
+            let token = try GrantToken.create()
+            guard token.count == 64, GrantToken.identifier(String(repeating:"a",count:64)) == "ffe054fe7ae0cb6dc65c3af9b61d5209" else {
+                try mark("grant-id-failed"); return
+            }
             for _ in 0..<120 {
                 if UIApplication.shared.applicationState == .active { break }
                 try await Task.sleep(for:.milliseconds(250))
@@ -267,14 +283,16 @@ struct Home:View {
         }
         if hub.health?.codex.isEmpty != false || hub.health?.site.isEmpty != false {
             Button { hub.showDeploy=true } label: { Label("一键部署",systemImage:"shippingbox") }.buttonStyle(Gilt())
-        } else if hub.health?.bridge != "4.1" {
-            Button { hub.showDeploy=true } label: { Label("更新 Codex 工作台至 4.1",systemImage:"arrow.down.circle") }.buttonStyle(Gilt())
+        } else if hub.health?.bridge != "4.2" {
+            Button { hub.showDeploy=true } label: { Label("更新 Codex 工作台至 4.2",systemImage:"arrow.down.circle") }.buttonStyle(Gilt())
         }
         VStack(alignment:.leading,spacing:6) {
             Kicker("常用操作").padding(.bottom,5)
             LineItem(icon:"safari",title:"网页控制台",detail:hub.active?.base ?? "") { hub.open(0) }
             Divider()
             LineItem(icon:"chevron.left.forwardslash.chevron.right",title:"Codex 工作台",detail:hub.health?.codex ?? "") { hub.tab=2 }
+            Divider()
+            LineItem(icon:"square.stack.3d.up",title:"模型管理",detail:"改名与开放范围") { hub.open(10) }
             Divider()
             LineItem(icon:"shippingbox",title:"部署与备份",detail:hub.health?.backup==true ? "有可用备份":"") { hub.showDeploy=true }
             Divider()
@@ -341,6 +359,7 @@ struct More:View {
                         LineItem(icon:"safari",title:"完整网页") { hub.open(0) }
                         LineItem(icon:"person.2",title:"账号与授权") { hub.open(1) }
                         LineItem(icon:"key",title:"创建和管理 Key") { hub.open(8) }
+                        LineItem(icon:"square.stack.3d.up",title:"模型管理",detail:"网关 3.2.4") { hub.open(10) }
                         LineItem(icon:"arrow.triangle.swap",title:"调度") { hub.open(3) }
                         LineItem(icon:"network",title:"网络诊断") { hub.open(2) }
                         LineItem(icon:"lock.shield",title:"住宅 IP 锁定") { hub.open(9) }
@@ -354,7 +373,7 @@ struct More:View {
                 }
                 Kicker("运行环境")
                 Text("建议使用 Ubuntu 22.04、24.04 或 Debian 12，需 systemd、Python 3.10 及以上、SSH、SFTP 和管理员权限。新站需提前在云防火墙放行 TCP 80 与 HTTPS 端口，默认 8443。请保留 SSH 登录端口。").font(.footnote).foregroundStyle(Color.dusk).lineSpacing(4)
-                Text("云渡 4.1.0   ·   内置网关 3.2.4").font(.caption).foregroundStyle(Color.cream)
+                Text("云渡 4.2.0   ·   内置网关 3.2.4").font(.caption).foregroundStyle(Color.cream)
             }.frame(maxWidth:740).padding(22)
         }
     }

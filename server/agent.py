@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Yundu 4.1 • private, supervised Codex App Server bridge (Python >= 3.10).
+"""Yundu 4.2 • private, supervised Codex App Server bridge (Python >= 3.10).
 
 SSH entry consumes one UUID-named file from the login user's private inbox.
 The root-installed copy --worker forwards a framed request to the unprivileged
@@ -11,6 +11,7 @@ import asyncio
 import base64
 import contextlib
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -33,9 +34,10 @@ HOME = Path("/var/lib/yundu4")
 ENTRY = "/usr/local/lib/yundu4/agent.py"
 BINARY = "/usr/local/bin/codex"
 BWRAP = "/usr/bin/bwrap"
-VERSION = "4.1"
+VERSION = "4.2"
 FULL_MINUTES = (5, 15, 30)
 CONFIRM_SECONDS = 120
+RISK_SECONDS = 5
 EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh")
 PATH = "/usr/local/bin:/usr/bin:/bin"
 LIMIT = 24 * 1024**2
@@ -294,7 +296,7 @@ class RPC:
             cwd=self.root, env=env, limit=8 * 1024**2, start_new_session=True)
         self.reader = asyncio.create_task(self.listen())
         try:
-            await self.call("initialize", {"clientInfo": {"name":"yundu_ios", "version":"4.1.0"}})
+            await self.call("initialize", {"clientInfo": {"name":"yundu_ios", "version":"4.2.0"}})
         except (SafeError, ConnectionError, asyncio.TimeoutError):
             if self.mode == "full":
                 raise SafeError("无法启动完全访问。请检查独立用户、Linux 命名空间和 Codex 版本。") from None
@@ -394,6 +396,8 @@ class Store:
         CREATE INDEX IF NOT EXISTS trace ON event(task,seq);
         CREATE TABLE IF NOT EXISTS task_access(
           task_id TEXT PRIMARY KEY, minutes INTEGER NOT NULL, expires INTEGER);
+        CREATE TABLE IF NOT EXISTS full_grant(
+          slot INTEGER PRIMARY KEY CHECK(slot=1), digest TEXT NOT NULL, principal TEXT NOT NULL);
         """)
         with self.db:
             # 4.0 writes ten positional values. Preserve that exact schema so a
@@ -405,6 +409,22 @@ class Store:
             for row in self.db.execute("SELECT id FROM task WHERE state IN ('approval','running','queued')").fetchall():
                 self.change(row["id"], "failed")
                 self.log(row["id"], "error", "服务已重启，原任务未自动重发。可继续现有会话。")
+
+    def read_grant(self):
+        row = self.db.execute("SELECT digest,principal FROM full_grant WHERE slot=1").fetchone()
+        return tuple(row) if row else None
+
+    def write_grant(self, grant):
+        # A revoke must be durable before it is acknowledged to a phone.
+        self.db.execute("PRAGMA synchronous=FULL")
+        try:
+            with self.db:
+                if grant:
+                    self.db.execute("INSERT INTO full_grant VALUES(1,?,?)",grant)
+                else:
+                    self.db.execute("DELETE FROM full_grant")
+        finally:
+            self.db.execute("PRAGMA synchronous=NORMAL")
 
     def record(self, tid):
         require(isinstance(tid, str) and UUID.fullmatch(tid), "任务编号无效。")
@@ -429,10 +449,10 @@ class Store:
 
     def start(self, mode, model, effort, prompt, project, thread, minutes=0):
         tid = str(uuid.uuid4())
-        waiting = mode in ("deploy","full")
+        waiting = mode == "deploy" or (mode == "full" and minutes != 0)
         nonce = secrets.token_hex(16) if waiting else None
         now = int(time.time())
-        expires = now + CONFIRM_SECONDS if mode == "full" else None
+        expires = now + CONFIRM_SECONDS if mode == "full" and waiting else None
         with self.db:
             self.db.execute("INSERT INTO task(id,state,title,mode,model,effort,created,thread,project,nonce) "
                             "VALUES(?,?,?,?,?,?,?,?,?,?)",
@@ -663,6 +683,12 @@ class Workbench:
             private_dir(p)
         self.store = Store(self.private)
         self.auth_lock = asyncio.Lock()
+        # Only a verifier lives on disk. Challenges and active jobs do not
+        # survive a service restart, and a grant never causes automatic replay.
+        self.grant = self.store.read_grant()
+        self.challenge = None
+        self.principal = None
+        self.long_jobs = set()
         self.approval = {}
         self.timeouts = {}
         self.active = {}
@@ -739,20 +765,113 @@ class Workbench:
         if method == "account/login/completed":
             if self.device and params.get("loginId") != self.device["loginId"]:
                 return
+            self.invalidate_grant()
             self.device.clear()
             self.hint = "" if params.get("success") else "授权未完成，请重新获取设备码。"
             self.clear_models()
+
+    def principal_for(self, account):
+        """Bind across process restarts without copying credentials or a raw email."""
+        if not isinstance(account,dict) or account.get("type") not in ("chatgpt","apiKey"):
+            return None
+        ident = [account.get(k) for k in ("accountId","id","email")]
+        if account["type"] == "apiKey":
+            # App Server does not return the key. The service uses file-backed
+            # credentials; replacing that file must not transfer the permission.
+            try:
+                st = (self.home/".codex/auth.json").lstat()
+            except OSError:
+                return None
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_uid != os.geteuid():
+                return None
+            ident.extend([st.st_dev, st.st_ino, st.st_ctime_ns])
+        if not any(ident):
+            return None
+        return hashlib.sha256(encode([account["type"],ident])).hexdigest()
+
+    @property
+    def grant_id(self):
+        return self.grant[0][:32] if self.grant else ""
+
+    @staticmethod
+    def verifier(token):
+        require(isinstance(token,str) and re.fullmatch("[0-9a-f]{64}",token),
+                "未找到本机的长期授权，请重新核对权限。")
+        return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+    def invalidate_grant(self):
+        self.challenge = None
+        if self.grant:
+            self.store.write_grant(None)
+            self.grant = None
+        jobs = [self.jobs[tid] for tid in self.long_jobs if tid in self.jobs and not self.jobs[tid].done()]
+        self.long_jobs.clear()
+        for job in jobs:
+            # A worker detecting an identity mismatch will abort itself below.
+            # Do not re-cancel it while it is tearing down its private process.
+            if job is not asyncio.current_task():
+                job.cancel()
+        return jobs
+
+    def verify_long(self, token):
+        require(self.can_full and self.grant and self.grant[1] == self.principal
+                and secrets.compare_digest(self.grant[0],self.verifier(token)),
+                "此设备的长期授权不可用，请刷新权限状态。")
+
+    async def permission(self, req):
+        op = req["op"]
+        if op == "grant_revoke":
+            # A trusted SSH administrator can revoke a lost phone's permission
+            # even while the Codex account RPC or sandbox is unavailable.
+            require(self.grant and req.get("persistentId") == self.grant_id,
+                    "长期授权已变化，请刷新权限状态。")
+            jobs = self.invalidate_grant()
+            if jobs:
+                await asyncio.gather(*jobs,return_exceptions=True)
+            return {"persistentId":self.grant_id}
+
+        require(self.can_full and not self.grant, "请先核对工作台版本和长期授权状态。")
+        received = time.monotonic()
+        info = await self.auth({"op":"status"},lite=True)
+        require(info["authenticated"] and self.principal and not self.device and not self.grant
+                and self.can_full, "请先核对当前 Codex 账号及长期授权状态。")
+        # No suspension between the final principal/nonce check and commit.
+        now = time.monotonic()
+        if op == "grant_prepare":
+            nonce = secrets.token_hex(24)
+            self.challenge = (nonce, now, self.principal)
+            return {"nonce":nonce,"waitSeconds":RISK_SECONDS}
+        nonce = req.get("nonce")
+        require(self.challenge and self.challenge[2] == self.principal
+                and isinstance(nonce,str) and nonce.isascii()
+                and secrets.compare_digest(self.challenge[0],nonce), "确认已失效，请重新阅读风险提示。")
+        if now - self.challenge[1] >= CONFIRM_SECONDS:
+            self.challenge = None
+            raise SafeError("确认已过期，请重新阅读风险提示。")
+        require(received - self.challenge[1] >= RISK_SECONDS, "请阅读风险提示，等待 5 秒后再确认。")
+        # The app performs biometrics. This private transport, as for timed
+        # approvals, trusts the SSH administrator and never accepts web inputs.
+        require(req.get("biometric") is True, "长期授权需要手机生物识别确认。")
+        grant = (self.verifier(req.get("token")),self.principal)
+        self.challenge = None
+        self.store.write_grant(grant)
+        self.grant = grant
+        return {"persistentId":self.grant_id}
 
     async def auth(self, req, lite=False):
         async with self.auth_lock:
             op = req["op"]
             installed = os.access(BINARY, os.X_OK) or self.factory is not RPC
             result = dict(installed=installed, authenticated=False, auth="未登录", models=[],
-                          apiVersion=VERSION,fullAccess=self.can_full,catalog=[])
+                          apiVersion=VERSION,fullAccess=self.can_full,catalog=[],
+                          persistentSupported=installed and self.can_full,persistentId="")
             if not installed:
+                self.invalidate_grant()
                 return result
             if op != "status":
                 require(not self.jobs and not self.approval, "请先结束现有任务，再更换 Codex 授权。")
+                self.invalidate_grant()
+                self.principal = None
             if not self.login or self.login.exited.is_set():
                 if self.login:
                     await self.login.close()
@@ -794,6 +913,11 @@ class Workbench:
                             re.fullmatch("[A-Za-z0-9-]{4,32}", code), "设备授权链接无效。")
                     self.device = {"url":url, "code":code, "loginId":reply["loginId"]}
             account = (await rpc.call("account/read", {"refreshToken": False})).get("account")
+            self.principal = self.principal_for(account)
+            if (not self.can_full or self.device or not self.principal
+                    or (self.challenge and self.challenge[2] != self.principal)
+                    or (self.grant and self.grant[1] != self.principal)):
+                self.invalidate_grant()
             if isinstance(account, dict) and account.get("type") in ("apiKey", "chatgpt"):
                 result.update(authenticated=True,auth="ChatGPT" if account["type"]=="chatgpt" else "API Key")
                 if not lite and (time.monotonic() >= self.models_until or req.get("refresh") is True):
@@ -808,6 +932,7 @@ class Workbench:
                 result["auth"] = self.hint
             if self.device:
                 result.update(code=self.device["code"],url=self.device["url"],auth="等待设备授权")
+            result["persistentId"] = self.grant_id
             return result
 
     async def add(self, req, previous):
@@ -823,20 +948,30 @@ class Workbench:
         if mode == "full":
             require(self.can_full, "请在部署与维护中更新 Codex 工作台，并使用独立的服务用户。")
             minutes = req.get("minutes", previous["minutes"] if previous else FULL_MINUTES[0])
-            require(type(minutes) is int and minutes in FULL_MINUTES, "完全访问仅能选择 5、15 或 30 分钟。")
+            require(type(minutes) is int and minutes in (*FULL_MINUTES,0), "完全访问时限无效。")
+        persistent = mode == "full" and minutes == 0
+        if persistent:
+            require("minutes" in req and "grantToken" in req, "请明确选择长期授权或限时授权。")
+        else:
+            require("grantToken" not in req)
         require(isinstance(model,str) and (not model or (SIMPLE.fullmatch(model) and not PROTECTED.search(model))),
                 "模型标识无效。")
         require(isinstance(effort,str) and (not effort or effort in EFFORTS),
                 "推理强度无效。")
         self.project(project)
         require((await self.auth({"op":"status"}, lite=True))["authenticated"], "请先完成 Codex 授权。")
+        if persistent:
+            self.verify_long(req["grantToken"])
         require(len(self.jobs) + len(self.approval) < 10, "任务队列已满。")
         thread = previous["thread"] if previous else None
         if thread:
             require(not self.store.db.execute("SELECT 1 FROM task WHERE thread=? AND state IN "
                     "('running','queued','approval')", (thread,)).fetchone(), "该会话已有任务执行中。")
         tid = self.store.start(mode, model, effort, prompt, project, thread, minutes)
-        if mode in ("deploy","full"):
+        if persistent:
+            self.long_jobs.add(tid)
+            self.schedule(tid,prompt)
+        elif mode in ("deploy","full"):
             self.approval[tid] = prompt
             if mode == "full":
                 self.timeouts[tid] = asyncio.get_running_loop().call_later(CONFIRM_SECONDS,self.expire,tid)
@@ -863,6 +998,7 @@ class Workbench:
 
     def cleanup(self, tid, job):
         self.jobs.pop(tid,None)
+        self.long_jobs.discard(tid)
         self.disarm(tid)
         # Cancellation is also possible while a coroutine is still scheduled
         # but has not yet entered its first try/finally.
@@ -878,8 +1014,12 @@ class Workbench:
             expiry = int(time.time()) + seconds
             self.timeouts[tid] = asyncio.get_running_loop().call_later(seconds,self.expire,tid)
         self.store.change(tid, "queued",expiry)
-        self.store.log(tid, "status", "任务已提交，等待工作副本空闲。" if not minutes else
-                       f"本任务已获准完全访问 {minutes} 分钟，等待时间计入时限。")
+        text = "任务已提交，等待工作副本空闲。"
+        if minutes:
+            text = f"本任务已获准完全访问 {minutes} 分钟，等待时间计入时限。"
+        elif tid in self.long_jobs:
+            text = "本任务使用长期完全访问授权，可随时撤销。"
+        self.store.log(tid,"status",text)
         job = self.jobs[tid] = asyncio.create_task(self.run(tid, prompt))
         job.add_done_callback(lambda finished: self.cleanup(tid,finished))
 
@@ -904,7 +1044,13 @@ class Workbench:
     async def execute(self, tid, prompt):
         record = self.store.record(tid)
         full = record["mode"] == "full"
-        if full:
+        persistent = full and record["minutes"] == 0
+        if persistent:
+            # Account or permission may have changed while this task queued.
+            await self.auth({"op":"status"},lite=True)
+            if tid not in self.long_jobs or not self.grant or not self.can_full:
+                raise asyncio.CancelledError()
+        elif full:
             require(tid in self.timeouts and record["expires"] and record["expires"]>time.time(),
                     "完全访问授权已过期。")
         self.store.change(tid,"running",record["expires"])
@@ -916,6 +1062,12 @@ class Workbench:
             await rpc.start()
             config = await rpc.call("config/read",{"cwd":str(root),"includeLayers":False})
             check_profile(config.get("config") or {}, self.root, self.home, record["mode"])
+            if persistent:
+                account = (await rpc.call("account/read",{"refreshToken":False})).get("account")
+                if self.principal_for(account) != self.principal:
+                    self.invalidate_grant()
+                    raise SafeError("工作进程账号已变化，长期授权已撤销。")
+                require(tid in self.long_jobs and self.grant and self.can_full, "长期授权已撤销。")
             opts = {"cwd":str(root), "approvalPolicy":"never",
                     "developerInstructions":GUIDE + ROLE[record["mode"]]}
             if record["model"]:
@@ -959,6 +1111,8 @@ class Workbench:
         op = req.get("op")
         if op in ("status","login","logout"):
             return await self.auth(req)
+        if op in ("grant_prepare","grant_confirm","grant_revoke"):
+            return await self.permission(req)
         if op == "upload":
             require(not self.jobs,"请等待当前任务结束后再上传附件。")
             return install_file(self.project(""),req)
@@ -1013,7 +1167,13 @@ class Workbench:
                         self.store.change(tid,"cancelled")
         elif op == "steer":
             require(tid in self.active,"任务当前不可追加。请等执行开始或继续会话。")
-            if row["mode"]=="full":
+            persistent = row["mode"]=="full" and row["minutes"]==0
+            require(persistent or "grantToken" not in req)
+            if persistent:
+                await self.auth({"op":"status"},lite=True)
+                self.verify_long(req.get("grantToken"))
+                require(tid in self.long_jobs and tid in self.active, "本任务已结束，无法追加指令。")
+            elif row["mode"]=="full":
                 require(tid in self.timeouts and row["expires"] and row["expires"]>time.time(),
                         "本次完全访问已到期，请重新授权。")
                 require(req.get("biometric") is True, "追加指令需要手机生物识别确认。")
@@ -1087,7 +1247,7 @@ def ssh(rid):
     if not (Path(ENTRY).is_file() and os.access(BINARY,os.X_OK)):
         if req.get("op") == "status":
             return dict(ok=True, installed=False, authenticated=False, auth="未安装", models=[],
-                        catalog=[],apiVersion=VERSION,fullAccess=False)
+                        catalog=[],apiVersion=VERSION,fullAccess=False,persistentSupported=False,persistentId="")
         raise SafeError("请先安装 Codex 工作台。")
     worker = ["/usr/bin/python3","-I",ENTRY,"--worker"]
     if os.geteuid()==0:

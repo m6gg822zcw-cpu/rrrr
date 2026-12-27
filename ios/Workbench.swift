@@ -81,7 +81,10 @@ private struct StudioAccount: Decodable, Equatable, Sendable {
     let catalog: [ModelItem]?
     let fullAccess: Bool?
     let catalogError: String?
-    var upgraded: Bool { apiVersion == "4.1" }
+    let persistentSupported: Bool?
+    var persistentId: String?
+    var upgraded: Bool { apiVersion == "4.1" || apiVersion == "4.2" }
+    var supportsLong: Bool { supportsFull && ready && apiVersion == "4.2" && persistentSupported == true }
     var supportsFull: Bool { upgraded && fullAccess == true }
     let installed: Bool
     let authenticated: Bool
@@ -198,6 +201,10 @@ struct Workbench: View {
     @State private var selected: String?
     @State private var journal = Journal()
     @State private var minutes = 5
+    @State private var localGrantID = ""
+    @State private var review: GrantReview?
+    @State private var revokeID: String?
+    @State private var statusRevision = 0
     @State private var drafts: [String: Draft] = [:]
     @State private var loadedDefaults = false
     @State private var refreshHistory = false
@@ -237,7 +244,7 @@ struct Workbench: View {
     private var requestFull: Bool { (job?.mode ?? mode) == "full" }
     private var monitorKey: String {
         guard listening else { return "off" }
-        return visible ? "visible." + (selected ?? "new") : "notifications"
+        return visible ? "visible." + String(statusRevision) + "." + (selected ?? "new") : "notifications"
     }
 
     var body: some View {
@@ -256,6 +263,14 @@ struct Workbench: View {
                 loadedDefaults = true
             }
             await monitor()
+        }
+        .task(id: remoteGrant) {
+            let expected = remoteGrant
+            guard !expected.isEmpty, let server = hub.active else { localGrantID = ""; return }
+            let found = await Vault.shared.grant(for: server, matching: expected) != nil
+            if !Task.isCancelled && remoteGrant == expected && hub.active == server {
+                localGrantID = found ? expected : ""
+            }
         }
         .onChange(of: hub.ready) { _, ready in
             if !ready {
@@ -297,6 +312,8 @@ struct Workbench: View {
         key = ""
         panel = nil
         confirmLogout = false
+        review = nil
+        revokeID = nil
         manualKey = false
         stopJob = nil
         importFile = false
@@ -314,7 +331,7 @@ struct Workbench: View {
                     landing.padding(.horizontal, 24).padding(.vertical, 36)
                 }
             } else {
-                if let info = account, !info.upgraded { upgradeNotice }
+                if let info = account, info.apiVersion != "4.2" { upgradeNotice }
                 if !jobs.isEmpty { sessionTabs }
                 transcript
                 if let job, job.state == "approval" {
@@ -331,7 +348,7 @@ struct Workbench: View {
 
     private var upgradeNotice: some View {
         HStack {
-            Text("旧版服务仍可用。完全访问和终端输出需要更新工作台。")
+            Text("更新至 4.2 工作台即可设置长期完全访问。")
                 .font(.caption).foregroundStyle(Color.dusk)
             Spacer()
             Button("去更新") { hub.showDeploy = true }.disabled(busy)
@@ -522,7 +539,12 @@ struct Workbench: View {
             Text(task.label).foregroundStyle(task.color).fontWeight(.semibold)
             Text(task.summary).lineLimit(1).minimumScaleFactor(0.7)
             Spacer(minLength: 4)
-            if task.live && task.mode == "full", let until = task.expires {
+            if task.live && task.mode == "full" && task.minutes == 0 {
+                Button { panel = .account } label: {
+                    Label("长期", systemImage: "infinity")
+                        .font(.caption.bold()).foregroundStyle(Color.orange)
+                }.accessibilityLabel("管理长期完全访问")
+            } else if task.live && task.mode == "full", let until = task.expires {
                 FullTimer(expires: until)
             }
             if journal.cursor > 0 {
@@ -607,7 +629,7 @@ struct Workbench: View {
     private var composer: some View {
         VStack(alignment: .leading, spacing: 9) {
             if requestFull {
-                Label(job?.state == "running" ? "完全访问中 · 追加指令需再次验证" : "完全访问 · \(minutes) 分钟 · 需验证身份",
+                Label(fullLabel,
                       systemImage: "lock.open")
                     .font(.caption).foregroundStyle(Color.orange)
             }
@@ -707,10 +729,21 @@ struct Workbench: View {
                     }.disabled(busy && item == .settings)
                 }
             }
+            .sheet(item: $review) { pending in
+                GrantRiskPage(review: pending, busy: busy, confirm: { confirmLong(pending) }, cancel: { review = nil })
+                    .id(pending.id)
+            }
+            .alert("撤销长期完全访问？", isPresented: Binding(get: { revokeID != nil },
+                    set: { if !$0 { revokeID = nil } }), presenting: revokeID) { id in
+                Button("撤销并停止相关任务", role: .destructive) { revokeLong(id) }
+                Button("取消", role: .cancel) {}
+            } message: { _ in
+                Text("该服务器上使用长期授权的排队和执行中任务都将停止。已执行的操作不会自动撤销。")
+            }
             .alert("在服务器上退出 Codex？", isPresented: $confirmLogout) {
                 Button("退出登录", role: .destructive) { authenticate(.logout) }
                 Button("取消", role: .cancel) {}
-            } message: { Text("任务历史和工作副本会保留。") }
+            } message: { Text("长期授权将失效。任务历史和工作副本会保留。") }
         }
         .tint(Color.cream).preferredColorScheme(.dark)
         .presentationDetents([.large])
@@ -784,6 +817,15 @@ struct Workbench: View {
             }
             Button("刷新状态") { authenticate(.refresh) }.disabled(busy)
         }
+        if !remoteGrant.isEmpty || account?.supportsLong == true {
+            Section("长期完全访问") {
+                if remoteGrant.isEmpty {
+                    Text("未开启").foregroundStyle(Color.dusk)
+                    Text("在任务设置选择「完全访问 → 授权时限 → 长期有效」。")
+                        .font(.footnote).foregroundStyle(Color.dusk)
+                } else { grantControls }
+            }
+        }
         Section {
             Toggle("任务完成提醒", isOn: Binding(get: { notify }, set: { setAlerts($0) }))
         } footer: {
@@ -828,7 +870,10 @@ struct Workbench: View {
     @ViewBuilder private var optionsPanel: some View {
         Section {
             if job == nil {
-                Picker("任务模式", selection: $mode) {
+                Picker("任务模式", selection: Binding(get: { mode }, set: { next in
+                    mode = next
+                    minutes = next == "full" && ownsGrant ? 0 : 5
+                })) {
                     ForEach(["read","write","deploy"], id: \.self) { Text(taskModes[$0] ?? $0).tag($0) }
                     if account?.supportsFull == true { Text("完全访问").tag("full") }
                 }.accessibilityIdentifier("workbench.mode")
@@ -856,15 +901,134 @@ struct Workbench: View {
         inferenceOptions
     }
 
+    private var remoteGrant: String { account?.persistentId ?? "" }
+    private var ownsGrant: Bool {
+        account?.supportsLong == true && !remoteGrant.isEmpty && localGrantID == remoteGrant
+    }
+
+    private var fullLabel: String {
+        if job?.state == "running" {
+            if job?.minutes == 0 { return ownsGrant ? "长期完全访问中" : "长期任务 · 本机未持有授权" }
+            return "完全访问中 · 追加指令需再次验证"
+        }
+        if minutes == 0 { return ownsGrant ? "完全访问 · 长期有效" : "长期授权不可用，请重新选择" }
+        return "完全访问 · \(minutes) 分钟 · 需验证身份"
+    }
+
+    @ViewBuilder private var grantControls: some View {
+        if !remoteGrant.isEmpty {
+            Label(ownsGrant ? "本机长期授权已开启" : "服务器已有长期授权，本机未持有",
+                  systemImage: "lock.open.trianglebadge.exclamationmark")
+                .font(.footnote.bold()).foregroundStyle(Color.orange)
+            Button("撤销长期授权", role: .destructive) { revokeID = remoteGrant }
+                .disabled(busy).accessibilityIdentifier("workbench.long.revoke")
+        }
+    }
+
     @ViewBuilder private var fullOptions: some View {
-        Picker("授权时限", selection: $minutes) {
+        Picker("授权时限", selection: Binding(get: { minutes }, set: { n in
+            if n != 0 || ownsGrant { minutes = n }
+            else { prepareLong() }
+        })) {
             ForEach([5, 15, 30], id: \.self) { n in Text("\(n) 分钟").tag(n) }
-        }.pickerStyle(.segmented)
+            if account?.supportsLong == true && (ownsGrant || remoteGrant.isEmpty) {
+                Text("长期有效").tag(0)
+            }
+        }.pickerStyle(.menu).disabled(busy).accessibilityIdentifier("workbench.duration")
+        if account?.supportsLong != true {
+            Text("长期授权需要更新至 4.2 工作台。").font(.caption).foregroundStyle(Color.dusk)
+        }
+        grantControls
         Label(fullDisclosure, systemImage: "exclamationmark.triangle")
             .font(.footnote).foregroundStyle(Color.orange)
-        Text("每次执行或续接前，需用面容 ID 或触控 ID 单独确认。授权后开始计时，包含排队时间，到期停止任务。")
-            .font(.footnote).foregroundStyle(Color.dusk)
+        if minutes == 0 {
+            Text("本机的长期任务无需逐次验证。可随时撤销，其他模式保持原权限。")
+                .font(.footnote).foregroundStyle(Color.dusk)
+        } else {
+            Text("每次执行或续接前，需用面容 ID 或触控 ID 单独确认。授权后开始计时，包含排队时间，到期停止任务。")
+                .font(.footnote).foregroundStyle(Color.dusk)
+        }
     }
+
+    private func prepareLong() {
+        guard allowed, panel == .settings, requestFull, account?.supportsLong == true,
+              remoteGrant.isEmpty, let server = hub.active else { return }
+        let selection = selected
+        perform { link in
+            let epoch = revision
+            let result: GrantChallenge = try await ask(link, ["op":"grant_prepare"])
+            guard allowed, panel == .settings, requestFull, hub.active == server,
+                  selected == selection, epoch == revision, remoteGrant.isEmpty,
+                  result.waitSeconds == 5, !result.nonce.isEmpty else { throw CancellationError() }
+            review = GrantReview(nonce: result.nonce, server: server, selection: selection)
+        }
+    }
+
+    private func confirmLong(_ pending: GrantReview) {
+        guard review?.id == pending.id, allowed, panel == .settings, requestFull,
+              remoteGrant.isEmpty, account?.supportsLong == true, pending.server == hub.active,
+              pending.selection == selected else { review = nil; return }
+        perform { link in
+            let epoch = revision
+            defer { review = nil }
+            let context = LAContext()
+            context.localizedFallbackTitle = ""
+            context.touchIDAuthenticationAllowableReuseDuration = 0
+            biometric = context
+            defer {
+                context.invalidate()
+                if biometric === context { biometric = nil }
+            }
+            guard context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: nil) else {
+                throw StudioError("请先启用面容 ID 或触控 ID。未开启长期授权。")
+            }
+            let passed = (try? await context.evaluatePolicy(.deviceOwnerAuthenticationWithBiometrics,
+                localizedReason: "为 \(pending.server.host) 上的 Codex 开启长期完全访问")) == true
+            guard passed else { throw StudioError("未通过身份验证，未开启长期授权。") }
+            for _ in 0..<25 {
+                if allowed || biometric !== context { break }
+                try await Task.sleep(for: .milliseconds(80))
+            }
+            guard allowed, biometric === context, epoch == revision, review?.id == pending.id,
+                  selected == pending.selection, panel == .settings, requestFull,
+                  hub.active == pending.server, hub.channel === link, remoteGrant.isEmpty else {
+                throw CancellationError()
+            }
+            let token = try GrantToken.create()
+            let id = GrantToken.identifier(token)
+            // Save before sending, so a lost response can be reconciled on refresh.
+            try await Vault.shared.saveGrant(token, for: pending.server)
+            guard allowed, biometric === context, epoch == revision, review?.id == pending.id,
+                  hub.active == pending.server, hub.channel === link, panel == .settings else {
+                throw CancellationError()
+            }
+            statusRevision &+= 1
+            let result: GrantReceipt = try await ask(link, ["op":"grant_confirm","nonce":pending.nonce,
+                                                            "biometric":true,"token":token])
+            guard result.persistentId == id else { throw StudioError("授权回执与本机不符，请刷新状态。") }
+            guard allowed, hub.active == pending.server, epoch == revision,
+                  review?.id == pending.id, selected == pending.selection else { throw CancellationError() }
+            localGrantID = id
+            account?.persistentId = id
+            minutes = 0
+        }
+    }
+
+    private func revokeLong(_ id: String) {
+        guard !id.isEmpty, remoteGrant == id, allowed, let server = hub.active else { return }
+        perform { link in
+            statusRevision &+= 1
+            let receipt: GrantReceipt = try await ask(link, ["op":"grant_revoke","persistentId":id])
+            guard receipt.persistentId.isEmpty else { throw StudioError("撤销未确认，请刷新服务器授权状态。") }
+            guard hub.active == server else { throw CancellationError() }
+            account?.persistentId = ""
+            localGrantID = ""
+            minutes = 5
+            if mode == "full" { mode = "read" }
+            await Vault.shared.removeGrant(server.id)
+        }
+    }
+
 
     @ViewBuilder private var inferenceOptions: some View {
         Section {
@@ -901,7 +1065,7 @@ struct Workbench: View {
                 rememberSelection = true
             }
         } header: { Text("模型与推理") } footer: {
-            Text("选项取决于当前账号。自填模型 ID 时可尝试不同强度。仅记住模型和强度，完全访问需逐次授权。")
+            Text("选项取决于当前账号。自填模型 ID 时可尝试不同强度。模型和强度可以按服务器记忆，长期授权需单独开启。")
         }
     }
 
@@ -949,7 +1113,7 @@ struct Workbench: View {
         prompt = draft?.text ?? ""
         files = draft?.files ?? []
         if mode == "full" { mode = "read" }
-        minutes = 5
+        minutes = task?.mode == "full" && task?.minutes == 0 && ownsGrant ? 0 : 5
         rememberSelection = task == nil
         if let draft {
             model = draft.model
@@ -970,7 +1134,7 @@ struct Workbench: View {
         let reply = try await link.studioReply(request, as: T.self)
         guard hub.channel === link, hub.ready else { throw CancellationError() }
         if hub.locked {
-            if let op=request["op"] as? String, ["start","steer","resume","approve","stop"].contains(op) {
+            if let op=request["op"] as? String, ["start","steer","resume","approve","stop","grant_confirm","grant_revoke"].contains(op) {
                 throw StudioError("服务器已收到操作。解锁后请核对会话与历史，避免重复提交。")
             }
             throw CancellationError()
@@ -1011,6 +1175,9 @@ struct Workbench: View {
             copied = false
             applyAccount(info)
             key = ""
+            if action == .logout || action == .device || action == .api {
+                if info.persistentId == "", let server = hub.active { await Vault.shared.removeGrant(server.id) }
+            }
             if action == .logout {
                 drafts.removeAll()
                 select(nil, keepDraft: false)
@@ -1055,6 +1222,10 @@ struct Workbench: View {
         if info.code != account?.code { copied = false }
         if info.ready && account?.code != nil && panel == .account { panel = nil }
         if !info.supportsFull && mode == "full" { mode = "read" }
+        if remoteGrant != (info.persistentId ?? "") || !info.supportsLong {
+            if minutes == 0 { minutes = 5 }
+            if review != nil { review = nil }
+        }
         if account != info { account = info }
     }
 
@@ -1088,7 +1259,18 @@ struct Workbench: View {
         }
         composing = false
         perform { link in
-            if full && append, let task = existing {
+            let long = full && (append ? existing?.minutes == 0 : (request["minutes"] as? Int) == 0)
+            if long {
+                let epoch = revision
+                let grant = remoteGrant
+                guard ownsGrant, let server = hub.active,
+                      let token = await Vault.shared.grant(for: server, matching: grant) else {
+                    throw StudioError("本机没有有效的长期授权。请刷新授权状态或选择限时时长。")
+                }
+                guard epoch == revision, hub.active == server, hub.channel === link, allowed,
+                      selected == existing?.id, ownsGrant, remoteGrant == grant else { throw CancellationError() }
+                request["grantToken"] = token
+            } else if full && append, let task = existing {
                 try await verifyFullAccess(link, task, steering: true)
                 request["biometric"] = true
             }

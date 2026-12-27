@@ -1,6 +1,7 @@
 """Offline integration tests for the private Yundu workbench. No credentials."""
 import asyncio
 import base64
+import hashlib
 import json
 import os
 import sqlite3
@@ -282,7 +283,7 @@ class WorkbenchTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_dynamic_catalog_pagination_and_manual_refresh(self):
         initial=await self.send("status")
-        self.assertEqual(initial["apiVersion"],"4.1")
+        self.assertEqual(initial["apiVersion"],"4.2")
         self.assertTrue(initial["fullAccess"])
         self.assertEqual(initial["catalog"][0]["id"],"demo")
         rpc=self.app.login
@@ -308,6 +309,235 @@ class WorkbenchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["catalog"][0],dict(id="model/a",name="Name",isDefault=True,
                                                    defaultEffort="high",efforts=["low","high"]))
         self.assertEqual(result["catalog"][1]["efforts"],["medium"])
+
+    async def grant_request(self):
+        challenge = await self.send("grant_prepare")
+        self.assertEqual(challenge["waitSeconds"], 5)
+        self.assertTrue(challenge["nonce"])
+        return dict(nonce=challenge["nonce"], biometric=True, token=os.urandom(32).hex())
+
+    async def grant_long(self):
+        # Replace only the agent's clock. asyncio's timer queue uses the OS clock.
+        with mock.patch.object(agent, "time", wraps=time) as clock:
+            clock.monotonic.return_value = 100.0
+            request = await self.grant_request()
+            clock.monotonic.return_value = 105.0
+            result = await self.send("grant_confirm", **request)
+        token = request["token"]
+        self.assertNotIn(token, str(result))
+        expected = hashlib.sha256(token.encode()).hexdigest()[:32]
+        self.assertEqual(result["persistentId"], expected)
+        return token, expected
+
+    async def test_persistent_requires_supported_service_and_login(self):
+        status = await self.send("status")
+        self.assertTrue(status["persistentSupported"])
+        self.assertEqual(status["persistentId"], "")
+        self.app.can_full = False
+        self.assertFalse((await self.send("status"))["persistentSupported"])
+        with self.assertRaises(agent.SafeError):
+            await self.send("grant_prepare")
+        self.app.can_full = True
+        await self.send("logout")
+        with self.assertRaises(agent.SafeError):
+            await self.send("grant_prepare")
+
+    async def test_persistent_confirmation_timer_expiry_and_replay(self):
+        with mock.patch.object(agent, "time", wraps=time) as clock:
+            clock.monotonic.return_value = 100.0
+            first = await self.grant_request()
+            for elapsed in (0.0, 4.999):
+                clock.monotonic.return_value = 100.0 + elapsed
+                with self.assertRaises(agent.SafeError):
+                    await self.send("grant_confirm", **first)
+                self.assertEqual((await self.send("status"))["persistentId"], "")
+            clock.monotonic.return_value = 105.0
+            confirmed = await self.send("grant_confirm", **first)
+            with self.assertRaises(agent.SafeError):
+                await self.send("grant_prepare")
+            await self.send("grant_revoke", persistentId=confirmed["persistentId"])
+            with self.assertRaises(agent.SafeError):
+                await self.send("grant_confirm", **first)
+            stale = await self.grant_request()
+            current = await self.grant_request()
+            self.assertNotEqual(stale["nonce"], current["nonce"])
+            clock.monotonic.return_value += 5.0
+            with self.assertRaises(agent.SafeError):
+                await self.send("grant_confirm", **stale)
+            clock.monotonic.return_value += 116.0
+            with self.assertRaises(agent.SafeError):
+                await self.send("grant_confirm", **current)
+        self.assertEqual((await self.send("status"))["persistentId"], "")
+
+    async def test_persistent_confirmation_requires_biometric_nonce_and_well_formed_token(self):
+        with mock.patch.object(agent, "time", wraps=time) as clock:
+            clock.monotonic.return_value = 1.0
+            for invalid in (dict(biometric=False), dict(biometric=1), dict(nonce="invalid"),
+                            dict(token="x"*64), dict(token="0"*63), dict(token=None)):
+                request = await self.grant_request()
+                clock.monotonic.return_value += 5.0
+                with self.assertRaises(agent.SafeError):
+                    await self.send("grant_confirm", **{**request, **invalid})
+            self.assertEqual((await self.send("status"))["persistentId"], "")
+
+    async def test_persistent_confirmation_accepts_only_one_concurrent_request(self):
+        with mock.patch.object(agent, "time", wraps=time) as clock:
+            clock.monotonic.return_value = 1.0
+            request = await self.grant_request()
+            clock.monotonic.return_value += 5
+            replies = await asyncio.gather(*(self.send("grant_confirm", **request) for _ in range(2)),
+                                           return_exceptions=True)
+        self.assertEqual(sum(isinstance(reply, agent.SafeError) for reply in replies), 1)
+        self.assertEqual(sum(isinstance(reply, dict) for reply in replies), 1)
+        grant_id = (await self.send("status"))["persistentId"]
+        self.assertEqual(grant_id, hashlib.sha256(request["token"].encode()).hexdigest()[:32])
+
+    async def test_persistent_survives_restart_and_never_exports_token(self):
+        token, grant_id = await self.grant_long()
+        await self.app.login.close()
+        self.app.store.db.close()
+        self.app = agent.Workbench(self.root, self.app.factory)
+        status = await self.send("status")
+        self.assertEqual(status["persistentId"], grant_id)
+        self.assertNotIn(token, str(status))
+        args = dict(mode="full", minutes=0, prompt="inspect", grantToken=token)
+        task = await self.send("start", **args)
+        tid = task["id"]
+        self.assertEqual(task["minutes"], 0)
+        self.assertIsNone(task["expires"])
+        self.assertIsNone(task["nonce"])
+        self.assertNotIn(tid, self.app.timeouts)
+        self.assertNotIn(tid, self.app.approval)
+        worker = await self.wait_for(tid)
+        self.assertEqual(worker.mode, "full")
+        worker.finish()
+        result = await self.wait_for(tid, False)
+        self.assertEqual(result["state"], "completed")
+        for obj in (task, result, await self.send("history"), *(rpc.calls for rpc in self.created)):
+            self.assertNotIn(token, str(obj))
+        for p in self.app.private.glob("history.db*"):
+            self.assertNotIn(token.encode(), p.read_bytes())
+        await self.send("grant_revoke", persistentId=grant_id)
+        await self.app.login.close()
+        self.app.store.db.close()
+        self.app = agent.Workbench(self.root, self.app.factory)
+        self.assertEqual((await self.send("status"))["persistentId"], "")
+        with self.assertRaises(agent.SafeError):
+            await self.send("start", **args)
+
+    async def test_persistent_requires_explicit_start_steer_and_resume(self):
+        token, grant_id = await self.grant_long()
+        for fields in (dict(mode="read", minutes=0), dict(mode="full"), dict(mode="full", minutes=5)):
+            with self.assertRaises(agent.SafeError):
+                await self.send("start", prompt="invalid", grantToken=token, **fields)
+        # A public identifier, empty duration or biometrics alone cannot use the grant.
+        for value in (None, grant_id, os.urandom(32).hex()):
+            with self.assertRaises(agent.SafeError):
+                await self.send("start", mode="full", minutes=0, prompt="test",
+                                grantToken=value, biometric=True)
+        tid = (await self.send("start", mode="full", minutes=0, prompt="test", grantToken=token))["id"]
+        proc = await self.wait_for(tid)
+        for extra in ({}, {"biometric":True}, {"grantToken":os.urandom(32).hex()}):
+            with self.assertRaises(agent.SafeError):
+                await self.send("steer", id=tid, prompt="wrong", **extra)
+        self.assertNotIn("turn/steer", dict(proc.calls))
+        await self.send("steer", id=tid, prompt="continue", grantToken=token)
+        self.assertIn("turn/steer", dict(proc.calls))
+        proc.finish()
+        await self.wait_for(tid, False)
+        with self.assertRaises(agent.SafeError):
+            await self.send("resume", id=tid, prompt="continue", minutes=0)
+        with self.assertRaises(agent.SafeError):
+            await self.send("resume", id=tid, prompt="continue", grantToken=token)
+        resumed = await self.send("resume", id=tid, prompt="continue", minutes=0, grantToken=token)
+        resumed_proc = await self.wait_for(resumed["id"])
+        self.assertIn("thread/resume", dict(resumed_proc.calls))
+        resumed_proc.finish()
+        await self.wait_for(resumed["id"], False)
+        finite = await self.send("resume", id=tid, prompt="timed", minutes=5)
+        self.assertEqual(finite["state"], "approval")
+        self.assertTrue(finite["nonce"])
+        await self.send("stop", id=finite["id"])
+
+    async def test_persistent_revoke_cancels_only_matching_work_and_blocks_reuse(self):
+        token, grant_id = await self.grant_long()
+        opts = dict(mode="full", minutes=0, grantToken=token)
+        tid = (await self.send("start", prompt="running", **opts))["id"]
+        active = await self.wait_for(tid)
+        queued = (await self.send("start", prompt="queued", **opts))["id"]
+        timed = await self.send("start", mode="full", minutes=30, prompt="timed")
+        self.assertEqual(timed["state"], "approval")
+        read = (await self.send("start", mode="read", prompt="read"))["id"]
+        with self.assertRaises(agent.SafeError):
+            await self.send("grant_revoke", persistentId="bad")
+        self.assertEqual((await self.send("status"))["persistentId"], grant_id)
+        self.assertFalse(active.exited.is_set())
+        revoke = await self.send("grant_revoke", persistentId=grant_id)
+        self.assertEqual(revoke["persistentId"], "")
+        for cancelled in (tid, queued):
+            self.assertEqual((await self.wait_for(cancelled, False))["state"], "cancelled")
+        self.assertTrue(active.exited.is_set())
+        self.assertEqual(sum(x.mode=="full" for x in self.created), 1)
+        self.assertEqual((await self.send("poll", id=timed["id"]))["state"], "approval")
+        await self.send("stop", id=timed["id"])
+        remaining = await self.wait_for(read)
+        remaining.finish()
+        self.assertEqual((await self.wait_for(read, False))["state"], "completed")
+        self.assertEqual((await self.send("status"))["persistentId"], "")
+        with self.assertRaises(agent.SafeError):
+            await self.send("start", prompt="revoked", **opts)
+        _, new_id = await self.grant_long()
+        with self.assertRaises(agent.SafeError):
+            await self.send("grant_revoke", persistentId=grant_id)
+        self.assertEqual((await self.send("status"))["persistentId"], new_id)
+        with self.assertRaises(agent.SafeError):
+            await self.send("start", prompt="old token", **opts)
+
+    async def test_persistent_logout_and_external_account_switch(self):
+        with mock.patch.object(agent, "time", wraps=time) as clock:
+            clock.monotonic.return_value = 1.0
+            request = await self.grant_request()
+            self.app.login.account = {"type":"chatgpt","email":"other@example.invalid"}
+            clock.monotonic.return_value += 5
+            with self.assertRaises(agent.SafeError):
+                await self.send("grant_confirm", **request)
+        token, _ = await self.grant_long()
+        self.app.login.account = {"type":"chatgpt","email":"third@example.invalid"}
+        self.assertEqual((await self.send("status"))["persistentId"], "")
+        with self.assertRaises(agent.SafeError):
+            await self.send("start", mode="full", minutes=0, grantToken=token, prompt="stale")
+        await self.grant_long()
+        await self.send("logout")
+        self.assertEqual((await self.send("status"))["persistentId"], "")
+        await self.send("login", key="test-key")
+        self.assertEqual((await self.send("status"))["persistentId"], "")
+
+    async def test_persistent_api_login_replacement_revokes_previous_device(self):
+        await self.send("login", key="test-key")
+        # Synthetic credential markers only. Real Codex auth files are never used here.
+        marker = self.root / ".codex" / "auth.json"
+        marker.write_text("{}")
+        token, grant_id = await self.grant_long()
+        self.assertEqual((await self.send("status"))["persistentId"], grant_id)
+        updated = marker.with_suffix(".new")
+        updated.write_text("{}")
+        updated.replace(marker)
+        with self.assertRaises(agent.SafeError):
+            await self.send("start", mode="full", minutes=0, grantToken=token, prompt="wrong account")
+        self.assertEqual((await self.send("status"))["persistentId"], "")
+
+    async def test_persistent_account_switch_while_queued_prevents_worker_launch(self):
+        token, _ = await self.grant_long()
+        first = (await self.send("start", mode="read", prompt="first"))["id"]
+        read = await self.wait_for(first)
+        queued = await self.send("start", mode="full", minutes=0, grantToken=token, prompt="queued")
+        self.assertEqual(queued["state"], "queued")
+        self.app.login.account = {"type":"chatgpt","email":"new@example.invalid"}
+        read.finish()
+        denied = await self.wait_for(queued["id"], False)
+        self.assertIn(denied["state"], ("cancelled", "failed"))
+        self.assertEqual((await self.send("status"))["persistentId"], "")
+        self.assertFalse(any(rpc.mode == "full" for rpc in self.created))
 
     async def test_full_access_requires_fresh_approval_and_resume(self):
         for value in (0,-1,1,60,"5",True,5.0,None):

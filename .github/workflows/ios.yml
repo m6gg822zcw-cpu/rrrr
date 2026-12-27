@@ -36,7 +36,7 @@ jobs:
       - uses: actions/upload-artifact@v6
         if: hashFiles('out/*.ipa') != ''
         with:
-          name: YunDu-4.1-unsigned
+          name: YunDu-4.2-unsigned
           path: out/*
           if-no-files-found: error
           retention-days: 7

@@ -33,7 +33,7 @@ for attempt in 1 2 3; do
     echo "Foreground cycle $attempt completed with PID $pid"
 done
 mkdir -p out
-xcrun simctl io "$id" screenshot out/YunDu-4.1-iPhone.png
+xcrun simctl io "$id" screenshot out/YunDu-4.2-iPhone.png
 xcrun simctl terminate "$id" com.rfjiuguan.yundu.console
 data=$(xcrun simctl get_app_container "$id" "$bundle" data)
 marker="$data/Documents/navigation-check"
@@ -52,5 +52,5 @@ if [[ "$result" != passed ]]; then
   exit 1
 fi
 test "$(launch)" = "$pid"
-echo '15 tab changes plus server editor open and close passed'
+echo 'Grant countdown, reset, token ID and 15 tab changes plus server editor open and close passed'
 xcrun simctl terminate "$id" "$bundle"
