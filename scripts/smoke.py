@@ -42,8 +42,28 @@ async def main():
             kwargs["stderr"]=None
             return await original(*a, **kwargs)
         asyncio.create_subprocess_exec=debug
-        for mode in ["read","write"]:
-            await sandbox(path,mode)
+        baseline=agent.filesystem
+        def corrected(root,home,mode):
+            rules=baseline(root,home,mode)
+            rules[str(home/".codex/tmp/arg0-linux")]="read"
+            rules[agent.BINARY]="read"
+            if strategy==2:
+                del rules[str(home/".codex")]
+                for item in ("auth.json","config.toml","sessions","archived_sessions","history.jsonl"):
+                    rules[str(home/".codex"/item)]="deny"
+            return rules
+        agent.filesystem=corrected
+        for strategy in (1,2):
+            print("Checking helper access",strategy,flush=True)
+            try:
+                for mode in ["read","write"]:
+                    await sandbox(path,mode)
+            except Exception as e:
+                print(str(e),flush=True)
+            else:
+                print("Verified helper policy",strategy,flush=True)
+                return
+        raise RuntimeError("No policy passed")
 
 if __name__=="__main__":
     asyncio.run(main())
