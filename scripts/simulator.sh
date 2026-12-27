@@ -6,8 +6,10 @@ xcodegen generate
 id=$(xcrun simctl list devices available -j | python3 -c '
 import json,sys
 d=json.load(sys.stdin)["devices"]
-print(next(v["udid"] for k in sorted(d,reverse=True) if "iOS" in k
+runtimes=sorted(d,key=lambda k: ("iOS-18-" in k,k),reverse=True)
+print(next(v["udid"] for k in runtimes if "iOS" in k
            for v in d[k] if v["name"].startswith("iPhone") and "Max" not in v["name"]))')
+xcrun simctl list devices available | grep -E -e "^-- iOS" -e "$id" || true
 xcodebuild -project YunDu.xcodeproj -scheme YunDu -configuration Release -destination "platform=iOS Simulator,id=$id" -derivedDataPath "$PWD/.build/Sim" COMPILER_INDEX_STORE_ENABLE=NO ONLY_ACTIVE_ARCH=YES 'SWIFT_ACTIVE_COMPILATION_CONDITIONS=$(inherited) YUNDU_NAVIGATION_TEST' build >.build/sim.log 2>&1 || {
   grep 'error:' .build/sim.log | cut -c1-350 | tail -45
   exit 1
