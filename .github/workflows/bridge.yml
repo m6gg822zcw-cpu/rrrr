@@ -1,0 +1,21 @@
+name: Linux bridge
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['server/**','tests/**','scripts/smoke.py','.github/workflows/bridge.yml']
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python3 -B -m unittest discover -s tests -v
+      - name: Start isolated Codex threads without user credentials
+        run: |
+          command -v bwrap || (sudo apt-get update && sudo apt-get install -y bubblewrap)
+          python3 -B scripts/smoke.py

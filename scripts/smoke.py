@@ -1,0 +1,38 @@
+"""Run only on a fresh, ephemeral CI runner. Never logs in or submits a model request."""
+import asyncio, os, sys, tempfile
+from pathlib import Path
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"server"))
+import agent
+import deploy
+
+async def sandbox(home,mode):
+    project=home/"workspace"
+    project.mkdir(exist_ok=True,mode=0o700)
+    proc=agent.RPC(project,home,mode,lambda *_:None)
+    try:
+        await proc.start()
+        result=await proc.call("config/read",{"cwd":str(project),"includeLayers":False})
+        agent.check_profile(result["config"],project,home,mode)
+        reply=await proc.call("thread/start",{"cwd":str(project),"approvalPolicy":"never"})
+        profile=reply.get("sandbox") or {}
+        print("Thread",mode,profile.get("type"),"net",profile.get("networkAccess"),flush=True)
+        assert profile.get("type")==("readOnly" if mode=="read" else "workspaceWrite")
+        assert not profile.get("networkAccess") and reply.get("approvalPolicy")=="never"
+    finally:
+        await proc.close()
+
+async def main():
+    if os.getenv("GITHUB_ACTIONS")!="true" or os.getuid()==0:
+        raise SystemExit("Requires a fresh non-root GitHub-hosted Linux runner")
+    # Put the official binary and CLI companion files into a disposable folder.
+    with tempfile.TemporaryDirectory() as d:
+        path=Path(d)
+        deploy.COD=path/"bin/codex"
+        deploy.install_binary()
+        agent.BINARY=str(deploy.COD)
+        print(deploy.run(agent.BINARY,"--version"),flush=True)
+        for mode in ["read","write"]:
+            await sandbox(path,mode)
+
+if __name__=="__main__":
+    asyncio.run(main())

@@ -3,6 +3,7 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
+    paths: ['ios/**','project.yml','site/**','Resources/**','server/**','scripts/build.sh','scripts/inspect.py','scripts/prepare.py']
 permissions:
   contents: read
 concurrency:
