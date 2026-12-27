@@ -50,6 +50,11 @@ def main():
     helper=Path("/usr/local/bin/codex-code-mode-host")
     for p in (SSH,LIB,HOME,Path("/usr/local/bin/codex"),helper,Path("/usr/local/bin/codex-exec-server"),Path("/var/lib/yundu4-ops")):
         assert not os.path.lexists(p),p
+    # GitHub images can give runner write access to /usr/local/bin. Only in
+    # this ephemeral VM, prepare the root-owned bin used on a standard host.
+    assert helper.parent.resolve()==helper.parent
+    subprocess.run(["stat","-c","Before smoke: %n %U:%G %a",str(helper.parent)],check=True)
+    subprocess.run(["sudo","install","-d","-o","root","-g","root","-m","0755",str(helper.parent)],check=True)
     SSH.mkdir(mode=0o700)
     (SSH/"inbox").mkdir(mode=0o700)
     for f in ("agent.py","deploy.py"):
