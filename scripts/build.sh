@@ -14,9 +14,10 @@ rm -rf .build/Payload
 app=.build/Payload/YunDu.app
 mkdir -p .build/Payload
 ditto "$derived/Build/Products/Release-iphoneos/YunDu.app" "$app"
-lipo -verify_arch arm64 "$app/YunDu"
+ls -lah "$app"
+lipo "$app/YunDu" -verify_arch arm64
 if codesign -dv "$app/YunDu" 2>/dev/null; then echo "Unexpected signing"; exit 1; fi
 ipa=out/YunDu-4.0.0-unsigned.ipa
 ditto -c -k --keepParent --norsrc .build/Payload "$ipa"
 unzip -tq "$ipa"
-python3 scripts/inspect.py "$ipa" | tee out/inspection.txt
+python3 -I scripts/inspect_ipa.py "$ipa" | tee out/inspection.txt
