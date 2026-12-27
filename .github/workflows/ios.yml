@@ -11,7 +11,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   build:
-    runs-on: macos-26
+    runs-on: ${{ github.run_attempt == 1 && 'macos-26' || 'macos-15' }}
     timeout-minutes: 45
     env:
       LC_ALL: en_US.UTF-8
@@ -22,7 +22,7 @@ jobs:
       - name: Toolchain
         run: |
           xcodebuild -version
-          command -v xcodegen || brew install xcodegen
+          command -v xcodegen || HOMEBREW_NO_AUTO_UPDATE=1 brew install xcodegen
       - name: Compile and inspect unsigned iPhone application
         if: hashFiles('project.yml') != ''
         run: bash scripts/build.sh
@@ -36,7 +36,7 @@ jobs:
       - uses: actions/upload-artifact@v6
         if: hashFiles('out/*.ipa') != ''
         with:
-          name: YunDu-4.2.2-unsigned
+          name: YunDu-4.2.3-unsigned
           path: out/*
           if-no-files-found: error
           retention-days: 7

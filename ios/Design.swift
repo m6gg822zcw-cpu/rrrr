@@ -127,7 +127,7 @@ struct Intro:View {
                         .shadow(color:.cream.opacity(0.4),radius:17)
                 }.scaleEffect(appear ? 1:0.73)
                 Text("云 渡").font(.system(size:30,weight:.medium,design:.serif)).tracking(6)
-                Text("Y U N D U   /   4 . 2 . 2").font(.caption2).foregroundStyle(Color.cream)
+                Text("Y U N D U   /   4 . 2 . 3").font(.caption2).foregroundStyle(Color.cream)
             }.opacity(appear ? 1:0.3)
         }.onAppear { withAnimation(.easeOut(duration:reduce ? 0:0.85)) { appear=true } }
     }

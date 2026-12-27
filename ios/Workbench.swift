@@ -238,7 +238,12 @@ struct Workbench: View {
     private var isAuthorized: Bool { account?.ready == true }
     private var anyActive: Bool { jobs.contains { $0.live } }
     private var visible: Bool { hub.tab == 2 && hub.web == nil && !hub.showDeploy && !hub.showEditor && !hub.showList }
-    private var listening: Bool { hub.ready && !hub.locked && scene == .active && (visible || (notify && anyActive)) }
+    private var listening: Bool {
+        // A Face ID interruption should not tear down and reopen the SSH monitor.
+        // Polling is suspended by the busy flag throughout verification.
+        let foreground = scene == .active || (scene == .inactive && busy && !hub.grantIdentity.idle)
+        return hub.ready && !hub.locked && foreground && (visible || (notify && anyActive))
+    }
     private var errorText: String { problem.isEmpty ? networkIssue : problem }
     private var draftKey: String { selected ?? "new" }
     private var allowed: Bool { hub.ready && !hub.locked && visible && UIApplication.shared.applicationState == .active }
@@ -300,7 +305,10 @@ struct Workbench: View {
             if !hub.locked && visible {
                 sheet(item)
                     .privacySensitive()
-                    .overlay { if scene != .active { Color.ink.ignoresSafeArea() } }
+                    .overlay {
+                        Color.ink.ignoresSafeArea().opacity(scene == .active ? 0 : 1)
+                            .allowsHitTesting(scene != .active)
+                    }
             } else { Color.ink.ignoresSafeArea() }
         }
         .fileImporter(isPresented: $importFile, allowedContentTypes: [.data]) { result in
@@ -1418,7 +1426,7 @@ struct Workbench: View {
             guard let link = hub.channel else { return }
             let epoch = revision
             @MainActor func current() -> Bool {
-                !Task.isCancelled && epoch == revision && !busy && hub.channel === link && !hub.locked
+                !Task.isCancelled && epoch == revision && !busy && scene == .active && hub.channel === link && !hub.locked
             }
             do {
                 if current(), visible, Date() >= statusAt {
@@ -1594,7 +1602,7 @@ private extension Workbench {
             guard DeviceIdentity.hasUsage, !DeviceIdentity.validUsage(nil),
                   !DeviceIdentity.validUsage("   ") else { GrantFixture.mark("usage-failed"); return }
             guard await GrantIdentity.negativeCheck(), GrantStep.previous() == nil else {
-                GrantFixture.mark("protected-item-negative-failed"); return
+                GrantFixture.mark("biometry-callback-failed"); return
             }
             try await waitFor("waiting-for-account") { allowed && account?.supportsLong == true && !busy }
             panel = .settings

@@ -4,14 +4,20 @@ cd "$(dirname "$0")/.."
 python3 scripts/prepare.py
 xcodegen generate
 id=$(xcrun simctl list devices available -j | python3 -c '
-import json,sys
+import json,re,sys
 d=json.load(sys.stdin)["devices"]
-runtimes=sorted(d,key=lambda k: ("iOS-18-" in k,k),reverse=True)
+def rank(runtime):
+    numbers=tuple(map(int,re.findall(r"\d+",runtime.rsplit(".",1)[-1])))
+    return (numbers[:1]==(18,),numbers)
+runtimes=sorted(d,key=rank,reverse=True)
 print(next(v["udid"] for k in runtimes if "iOS" in k
            for v in d[k] if v["name"].startswith("iPhone") and "Max" not in v["name"]))')
 xcrun simctl list devices available | grep -E -e "^-- iOS" -e "$id" || true
+# Let the simulator boot while SwiftPM is resolving dependencies. The
+# bootstatus call below still waits for a complete, successful startup.
+xcrun simctl boot "$id" || echo 'Checking whether this simulator is already running'
 xcodebuild -project YunDu.xcodeproj -scheme YunDu -configuration Release -destination "platform=iOS Simulator,id=$id" -derivedDataPath "$PWD/.build/Sim" COMPILER_INDEX_STORE_ENABLE=NO ONLY_ACTIVE_ARCH=YES 'SWIFT_ACTIVE_COMPILATION_CONDITIONS=$(inherited) YUNDU_NAVIGATION_TEST' build >.build/sim.log 2>&1 || {
-  grep 'error:' .build/sim.log | cut -c1-350 | tail -45
+  tail -60 .build/sim.log | cut -c1-350
   exit 1
 }
 app=.build/Sim/Build/Products/Release-iphonesimulator/YunDu.app
@@ -19,7 +25,7 @@ python3 - "$app" <<'CHECK'
 from pathlib import Path
 import sys
 images=[p.read_bytes() for p in Path(sys.argv[1]).glob("YunDu*") if p.is_file()]
-for marker in (b"YUNDU_RUN_NAVIGATION_CHECK", b"YUNDU_GRANT_CHECK"):
+for marker in (b"YUNDU_RUN_NAVIGATION_CHECK", b"YUNDU_GRANT_CHECK", b"YUNDU_MANUAL_TAP"):
     assert any(marker in image for image in images), "Simulator check missing: "+marker.decode()
 CHECK
 xcrun simctl bootstatus "$id" -b
@@ -37,16 +43,18 @@ for attempt in 1 2 3; do
     echo "Foreground cycle $attempt completed with PID $pid"
 done
 mkdir -p out
-xcrun simctl io "$id" screenshot out/YunDu-4.2.2-iPhone.png
+xcrun simctl io "$id" screenshot out/YunDu-4.2.3-iPhone.png
 xcrun simctl terminate "$id" com.rfjiuguan.yundu.console
 data=$(xcrun simctl get_app_container "$id" "$bundle" data)
 marker="$data/Documents/navigation-check"
 rm -f "$marker"
 pid=$(SIMCTL_CHILD_YUNDU_RUN_NAVIGATION_CHECK=1 xcrun simctl launch "$id" "$bundle" | awk '{print $NF}')
+[[ "$pid" =~ ^[0-9]+$ ]]
 echo "Navigation PID $pid"
 for attempt in $(seq 1 85); do
   result=$(cat "$marker" 2>/dev/null || true)
   if [[ "$result" == passed ]]; then break; fi
+  if [[ "$result" == *failed* ]]; then break; fi
   if (( attempt % 10 == 0 )); then echo "Navigation progress: $result"; fi
   sleep 1
 done
@@ -67,7 +75,7 @@ rm -f "$marker"
 pid=$(SIMCTL_CHILD_YUNDU_GRANT_CHECK=1 xcrun simctl launch "$id" "$bundle" | awk '{print $NF}')
 [[ "$pid" =~ ^[0-9]+$ ]]
 echo "Grant confirmation PID $pid"
-for attempt in $(seq 1 70); do
+for attempt in $(seq 1 125); do
   result=$(cat "$marker" 2>/dev/null || true)
   if [[ "$result" == passed ]]; then break; fi
   if [[ "$result" == *failed* ]]; then break; fi
@@ -82,22 +90,31 @@ if [[ "$result" != passed ]]; then
 fi
 sleep 2
 test "$(launch)" = "$pid"
-grep -E '^Protected Keychain check G0[349] -[0-9]+$' "$data/Documents/biometry-negative"
+python3 - "$data/Documents/biometry-negative" <<'CALLBACK'
+from pathlib import Path
+import re,sys
+result = Path(sys.argv[1]).read_text()
+if not re.fullmatch(r"Biometry callback rejected -[1-9][0-9]*\n?", result):
+    sys.exit("No verified rejection from the biometric callback")
+print(result.rstrip())
+CALLBACK
 echo "Grant confirmation completed with the original process still running"
 xcrun simctl terminate "$id" "$bundle"
 
 # Drive the visible confirmation buttons. Only the account, transport and
 # authentication outcomes are simulated for this test.
-test_config=Debug
-if [[ "$app" == */Release-iphonesimulator/* ]]; then test_config=Release; fi
-xcodebuild -project YunDu.xcodeproj -scheme YunDu -configuration "$test_config" \
+rm -f "$marker"
+echo "Starting XCUITest on the running simulator"
+xcodebuild -project YunDu.xcodeproj -scheme YunDu -configuration Release \
     -destination "platform=iOS Simulator,id=$id" -derivedDataPath "$PWD/.build/Sim" \
-    -parallel-testing-enabled NO -only-testing:YunDuGrantUITests/GrantConsentTests/testConsentAndRetry \
+    -destination-timeout 120 -parallel-testing-enabled NO -only-testing:YunDuGrantUITests/GrantConsentTests/testConsentAndRetry \
     COMPILER_INDEX_STORE_ENABLE=NO ONLY_ACTIVE_ARCH=YES \
     'SWIFT_ACTIVE_COMPILATION_CONDITIONS=$(inherited) YUNDU_NAVIGATION_TEST' \
     test >.build/grant-ui.log 2>&1 || {
     xcrun simctl io "$id" screenshot out/GrantTapFailure.png || true
-    tail -80 .build/grant-ui.log | cut -c1-350
+    echo "Last grant marker:"
+    cat "$marker" || true
+    tail -90 .build/grant-ui.log | cut -c1-350
     exit 1
 }
 grep -E 'Test Case .*testConsentAndRetry.*passed|Executed 1 test, with 0 failures' .build/grant-ui.log || {

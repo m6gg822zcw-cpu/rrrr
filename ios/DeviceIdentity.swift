@@ -33,8 +33,7 @@ enum DeviceIdentity {
         }
     }
 
-    static func availabilityMessage(_ error: NSError?) -> String {
-        guard let code = error?.code else { return "无法启动身份验证，请检查面容 ID 或触控 ID 设置。" }
+    static func availabilityMessage(_ code: Int) -> String {
         switch code {
         case LAError.Code.biometryLockout.rawValue:
             return "生物识别已锁定，请用锁屏密码解锁设备后再试。"

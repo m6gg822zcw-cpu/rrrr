@@ -39,8 +39,8 @@ struct Console:View {
                 }.frame(maxWidth:.infinity,maxHeight:.infinity)
                 BottomBar()
             }
-            .disabled(hub.locked || covered)
-            .allowsHitTesting(!hub.locked && !covered)
+            .disabled(hub.locked)
+            .allowsHitTesting(!hub.locked)
             .accessibilityHidden(hub.locked || covered)
             if hub.locked {
                 ZStack {
@@ -55,14 +55,14 @@ struct Console:View {
                 }
             }
             if intro { Intro().transition(.opacity) }
-            if covered { Color.ink.ignoresSafeArea() }
+            Color.ink.ignoresSafeArea().opacity(covered ? 1 : 0).allowsHitTesting(covered)
         }
-        .sheet(isPresented:$hub.showList) { ServerList().overlay { if covered { Color.ink.ignoresSafeArea() } } }
-        .sheet(isPresented:$hub.showEditor) { ServerEditor(initial:hub.editor).id(hub.editor?.id).overlay { if covered { Color.ink.ignoresSafeArea() } } }
-        .sheet(isPresented:$hub.showDeploy) { DeployPage().overlay { if covered { Color.ink.ignoresSafeArea() } } }
+        .sheet(isPresented:$hub.showList) { ServerList().overlay { Color.ink.ignoresSafeArea().opacity(covered ? 1 : 0).allowsHitTesting(covered) } }
+        .sheet(isPresented:$hub.showEditor) { ServerEditor(initial:hub.editor).id(hub.editor?.id).overlay { Color.ink.ignoresSafeArea().opacity(covered ? 1 : 0).allowsHitTesting(covered) } }
+        .sheet(isPresented:$hub.showDeploy) { DeployPage().overlay { Color.ink.ignoresSafeArea().opacity(covered ? 1 : 0).allowsHitTesting(covered) } }
         .fullScreenCover(item:$hub.web) { dest in
             WebConsole(serverID:dest.server.id,origin:dest.server.base,destination:dest.tab) { hub.web=nil }
-                .overlay { if covered || hub.locked { Color.ink.ignoresSafeArea() } }
+                .overlay { Color.ink.ignoresSafeArea().opacity(covered || hub.locked ? 1 : 0).allowsHitTesting(covered || hub.locked) }
         }
         .task {
             if !reduce { try? await Task.sleep(for:.milliseconds(860)) }
@@ -367,7 +367,7 @@ struct More:View {
                 DeviceCheck(identity: hub.grantIdentity)
                 Kicker("运行环境")
                 Text("建议使用 Ubuntu 22.04、24.04 或 Debian 12，需 systemd、Python 3.10 及以上、SSH、SFTP 和管理员权限。新站需提前在云防火墙放行 TCP 80 与 HTTPS 端口，默认 8443。请保留 SSH 登录端口。").font(.footnote).foregroundStyle(Color.dusk).lineSpacing(4)
-                Text("云渡 4.2.2 (423)   ·   内置网关 3.2.4").font(.caption).foregroundStyle(Color.cream)
+                Text("云渡 4.2.3 (424)   ·   内置网关 3.2.4").font(.caption).foregroundStyle(Color.cream)
             }.frame(maxWidth:740).padding(22)
         }
     }

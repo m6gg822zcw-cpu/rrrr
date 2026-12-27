@@ -11,14 +11,14 @@ concurrency:
   cancel-in-progress: true
 jobs:
   preview:
-    # Prefer iOS 18. If this pool is exhausted, a retry can use the device build pool.
-    runs-on: ${{ github.run_attempt == 1 && 'macos-15-intel' || 'macos-26' }}
-    timeout-minutes: 30
+    # Use Apple silicon. A rerun tries the pool with an iOS 18 runtime.
+    runs-on: ${{ github.run_attempt == 1 && 'macos-26' || 'macos-15' }}
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
-      - run: command -v xcodegen || brew install xcodegen
+      - run: command -v xcodegen || HOMEBREW_NO_AUTO_UPDATE=1 brew install xcodegen
       - name: Select Xcode and run iPhone checks
         run: |
           dev=$(find /Applications -maxdepth 1 -name 'Xcode_26*.app' -print | sort -V | tail -1)
