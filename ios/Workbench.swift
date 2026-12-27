@@ -142,6 +142,7 @@ private struct Journal {
     var cursor = 0
     var clipped = false
     private var bytes = 0
+    private var previousUserChunk = false
 
     mutating func append(_ page: Job) {
         if page.tailTruncated == true { clipped = true }
@@ -149,13 +150,21 @@ private struct Journal {
             cursor = entry.seq
             let size = entry.text.utf8.count
             bytes += size
-            if (entry.kind == "message" || entry.kind == "output"),
+            // The bridge divides one input into 4096-scalar log events.
+            // Present long continuations together without changing their cursors
+            // or the server archive; bound even malformed runs of adjacent chunks.
+            if entry.kind == "user", previousUserChunk,
+               let last = lines.indices.last, lines[last].kind == "user",
+               lines[last].text.utf8.count + size <= 280_000 {
+                lines[last].text += entry.text
+            } else if (entry.kind == "message" || entry.kind == "output"),
                let last = lines.indices.last, lines[last].kind == entry.kind,
                lines[last].text.utf8.count + size <= 6400 {
                 lines[last].text += entry.text
             } else {
                 lines.append(entry)
             }
+            previousUserChunk = entry.kind == "user" && entry.text.unicodeScalars.count == 4096
         }
         var cut = 0
         while cut < lines.count && (lines.count - cut > 500 || bytes > 1_500_000) {
@@ -219,7 +228,8 @@ struct Workbench: View {
     @State private var model = ""
     @State private var effort = ""
     @State private var project = ""
-    @State private var prompt = ""
+    @StateObject private var input = WorkbenchInput()
+    @ScaledMetric(relativeTo: .body) private var lineHeight: CGFloat = 21
     @State private var files: [String] = []
     @State private var key = ""
     @State private var manualKey = false
@@ -232,7 +242,7 @@ struct Workbench: View {
     @State private var networkIssue = ""
     @State private var revision = 0
     @State private var copied = false
-    @FocusState private var composing: Bool
+    @State private var composing = false
 
     private var job: Job? { jobs.first { $0.id == selected } }
     private var isAuthorized: Bool { account?.ready == true }
@@ -345,6 +355,14 @@ struct Workbench: View {
     private var workspace: some View {
         VStack(spacing: 0) {
             header
+            if hub.health?.codexReady == false && hub.health?.codex.isEmpty == false {
+                Button { hub.showDeploy = true } label: {
+                    Label("执行组件不全 · 前往修复", systemImage: "wrench.and.screwdriver")
+                        .font(.footnote.weight(.medium)).foregroundStyle(Color.cream)
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .background(Color.orange.opacity(0.10))
+                }.disabled(busy)
+            }
             if !errorText.isEmpty && hub.ready && panel == nil { warning }
             if !hub.ready || !isAuthorized {
                 ScrollView {
@@ -592,10 +610,10 @@ struct Workbench: View {
             }.frame(maxWidth: .infinity, minHeight: 158, alignment: .leading)
             Text("输入指令，或点选以下示例。运行中的任务会留在服务器上，稍后可从历史中查看。")
                 .font(.subheadline).foregroundStyle(Color.dusk)
-            if prompt.isEmpty {
+            if input.isEmpty {
                 ForEach(["检查项目依赖，列出部署前的风险", "检查流式输出为什么可能延迟", "梳理登录流程和失败任务清理逻辑"], id: \.self) { suggestion in
                     Button {
-                        prompt = suggestion
+                        input.replace(with: suggestion)
                         composing = true
                     } label: {
                         HStack {
@@ -665,9 +683,16 @@ struct Workbench: View {
                     }
                 }
             }
-            TextField(job == nil ? "向 Codex 描述任务…" : actionName + "…", text: $prompt, axis: .vertical)
-                .focused($composing).lineLimit(1...5).textInputAutocapitalization(.never)
-                .autocorrectionDisabled().disabled(busy).padding(.vertical, 7)
+            let hint = job == nil ? "向 Codex 描述任务…" : actionName + "…"
+            WorkbenchEditor(input: input, hint: hint, busy: busy, editing: $composing)
+                .frame(height: min(150, lineHeight * CGFloat(input.rows) + 10))
+                .overlay(alignment: .leading) {
+                    if input.isEmpty {
+                        Text(hint).foregroundStyle(Color.dusk.opacity(0.7))
+                            .lineLimit(1).allowsHitTesting(false).accessibilityHidden(true)
+                    }
+                }
+                .padding(.vertical, 3)
             HStack(spacing: 14) {
                 Button { importFile = true } label: {
                     Image(systemName: "paperclip").frame(width: 30, height: 40)
@@ -696,8 +721,8 @@ struct Workbench: View {
                     Image(systemName: "arrow.up").font(.headline).foregroundStyle(Color.ink)
                         .frame(width: 40, height: 40).background(Color.cream, in: Circle())
                 }
-                .disabled(busy || prompt.isEmpty || (requestFull && account?.supportsFull != true))
-                .opacity(busy || prompt.isEmpty ? 0.48 : 1)
+                .disabled(busy || input.isEmpty || (requestFull && account?.supportsFull != true))
+                .opacity(busy || input.isEmpty ? 0.48 : 1)
                 .accessibilityLabel(actionName).accessibilityIdentifier("workbench.send")
             }
         }
@@ -1171,9 +1196,9 @@ struct Workbench: View {
     }
 
     private func select(_ task: Job?, keepDraft: Bool = true) {
-        if keepDraft && (!prompt.isEmpty || !files.isEmpty) {
+        if keepDraft && (!input.isEmpty || !files.isEmpty) {
             if drafts.count >= 12, let old = drafts.keys.first { drafts[old] = nil }
-            drafts[draftKey] = Draft(text: prompt, files: files, model: model, effort: effort)
+            drafts[draftKey] = Draft(text: input.snapshot, files: files, model: model, effort: effort)
         } else {
             drafts[draftKey] = nil
         }
@@ -1186,7 +1211,7 @@ struct Workbench: View {
         following = true
         composing = false
         problem = ""
-        prompt = draft?.text ?? ""
+        input.replace(with: draft?.text ?? "")
         files = draft?.files ?? []
         if mode == "full" { mode = "read" }
         minutes = task?.mode == "full" && task?.minutes == 0 && ownsGrant ? 0 : 5
@@ -1306,17 +1331,16 @@ struct Workbench: View {
     }
 
     private func send() {
-        guard allowed, !busy else { return }
-        let text = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty, text.unicodeScalars.count <= 64000 else {
-            problem = "请输入 1 至 64000 个字符。"; return
-        }
+        guard allowed, !busy, !input.isEmpty else { return }
         let append = job?.state == "running"
         let full = requestFull
         let existing = job
         if full && account?.supportsFull != true { problem = "此服务器不支持完全访问。"; return }
         let configure = !append && (job == nil || account?.upgraded == true)
         if configure && !validateSelection() { return }
+        let text = input.snapshot
+        let inputVersion = input.generation
+        let sendRevision = revision &+ 1
         var request: [String: Any] = ["op":"start", "prompt": text, "files": files]
         if let task = existing {
             guard append || task.resumable else { return }
@@ -1335,6 +1359,13 @@ struct Workbench: View {
         }
         composing = false
         perform { link in
+            guard await WorkbenchInput.valid(text) else {
+                throw StudioError("请输入 1 至 64000 个字符。已保留草稿，超出部分可改用附件。")
+            }
+            guard allowed, revision == sendRevision, selected == existing?.id,
+                  input.generation == inputVersion, hub.channel === link else {
+                throw StudioError("输入或会话已变化，未发送。请核对后再试。")
+            }
             let long = full && (append ? existing?.minutes == 0 : (request["minutes"] as? Int) == 0)
             if long {
                 let epoch = revision
@@ -1350,12 +1381,19 @@ struct Workbench: View {
                 try await verifyFullAccess(link, task, steering: true)
                 request["biometric"] = true
             }
-            guard hub.channel === link, !hub.locked else { throw CancellationError() }
+            guard hub.channel === link, allowed, selected == existing?.id, revision == sendRevision,
+                  input.generation == inputVersion else { throw CancellationError() }
             let reply: Job = try await ask(link, request)
-            if !append { select(reply, keepDraft: false) }
+            guard selected == existing?.id, input.generation == inputVersion else {
+                throw StudioError("服务器已收到指令。已保留新草稿，原任务请在会话与历史中查看。")
+            }
+            if append {
+                input.replace(with: "")
+                files = []
+            } else {
+                select(reply, keepDraft: false)
+            }
             merge(reply)
-            prompt = ""
-            files = []
             following = true
         }
     }
@@ -1562,13 +1600,38 @@ private struct ArchiveReader: View {
     }
 }
 
+private struct UserCommandLine: View {
+    let text: String
+    @State private var expanded = false
+
+    var body: some View {
+        if text.utf8.count > 1200 || text.utf8.filter({ $0 == 10 }).count > 10 {
+            VStack(alignment: .leading, spacing: 9) {
+                if expanded {
+                    CommandReader(text: text).frame(height: 270)
+                } else {
+                    Text(verbatim: String(text.prefix(220))).lineLimit(5)
+                }
+                Button {
+                    expanded.toggle()
+                } label: {
+                    Label(expanded ? "收起指令" : "查看完整指令", systemImage: expanded ? "chevron.up" : "doc.text")
+                        .font(.footnote.weight(.medium)).foregroundStyle(Color.cream)
+                }
+            }
+        } else {
+            Text(verbatim: text).textSelection(.enabled)
+        }
+    }
+}
+
 private struct StudioLine: View, Equatable {
     let entry: Entry
 
     var body: some View {
         switch entry.kind {
         case "user":
-            Text(verbatim: entry.text).textSelection(.enabled)
+            UserCommandLine(text: entry.text)
                 .padding(.horizontal, 15).padding(.vertical, 11)
                 .background(Color.lilac.opacity(0.17), in: RoundedRectangle(cornerRadius: 17))
                 .frame(maxWidth: .infinity, alignment: .trailing)
@@ -1656,6 +1719,37 @@ private extension Workbench {
                   !ownsGrant, minutes == 5, mode == "read" else { GrantFixture.mark("revoke-failed"); return }
             panel = nil
             try await Task.sleep(for: .milliseconds(600))
+            if !GrantFixture.manual {
+                try await waitFor("editor-mounted") { allowed && !busy && input.mounted }
+                let expected = GrantFixture.longPrompt
+                guard expected.unicodeScalars.count == 64_000,
+                      await WorkbenchInput.valid(expected),
+                      !(await WorkbenchInput.valid(expected + "尾")),
+                      !(await WorkbenchInput.valid("  \t \n")) else {
+                    GrantFixture.mark("length-failed"); return
+                }
+                // Deliver a mixed-script paste through the mounted UITextView's
+                // delegate, then drive the production send action twice.
+                input.simulateEdit(expected)
+                guard !input.isEmpty, input.rows == 5, input.snapshot == expected else {
+                    GrantFixture.mark("paste-failed"); return
+                }
+                send()
+                try await waitFor("first-send-preserves-draft") { !busy }
+                guard input.snapshot == expected, problem == "离线重试验证" else {
+                    GrantFixture.mark("preserve-draft-failed"); return
+                }
+                send()
+                try await waitFor("retry-large-input") { !busy }
+                guard problem.isEmpty, input.isEmpty, input.snapshot.isEmpty,
+                      journal.cursor == 16, journal.lines.count == 1,
+                      journal.lines.first?.text.utf8.elementsEqual(expected.utf8) == true,
+                      await GrantFixture.shared.receivedExactlyTwice() else {
+                    GrantFixture.mark("long-prompt-failed"); return
+                }
+                try Data("Long prompt 64000 OK".utf8).write(
+                    to: URL.documentsDirectory.appendingPathComponent("long-prompt"), options: .atomic)
+            }
             grantCheckPassed = true
             GrantFixture.mark("passed")
         } catch {

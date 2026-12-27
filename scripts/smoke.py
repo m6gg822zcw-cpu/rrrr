@@ -47,7 +47,8 @@ def main():
     if os.getenv("GITHUB_ACTIONS")!="true" or os.getenv("RUNNER_ENVIRONMENT")!="github-hosted" or os.getuid()==0:
         raise SystemExit("Requires a fresh non-root GitHub-hosted Linux runner")
     os.umask(0o077)
-    for p in (SSH,LIB,HOME,Path("/usr/local/bin/codex"),Path("/var/lib/yundu4-ops")):
+    helper=Path("/usr/local/bin/codex-code-mode-host")
+    for p in (SSH,LIB,HOME,Path("/usr/local/bin/codex"),helper,Path("/usr/local/bin/codex-exec-server"),Path("/var/lib/yundu4-ops")):
         assert not os.path.lexists(p),p
     SSH.mkdir(mode=0o700)
     (SSH/"inbox").mkdir(mode=0o700)
@@ -64,6 +65,20 @@ def main():
     health=rpc("deploy",action="health")["health"]
     print(health["codex"],"Bridge",health["bridge"],flush=True)
     assert health["bridge"]=="4.2" and health["codex"]
+    assert health["codexReady"] and not health["codexIssue"]
+    original=Path("/usr/local/bin/codex").stat().st_ino
+    subprocess.run(["sudo","mv",str(helper),str(LIB/"held-host")],check=True)
+    failure=rpc("deploy",action="health")["health"]
+    assert not failure["codexReady"] and failure["codexIssue"]
+    job=rpc("deploy",action="codex")["job"]
+    deadline=time.monotonic()+295
+    while job["state"]=="running" and time.monotonic()<deadline:
+        time.sleep(2)
+        job=rpc("deploy",action="status")["job"]
+    print("Host repair",job["state"],job["logs"],flush=True)
+    assert job["state"]=="done"
+    assert rpc("deploy",action="health")["health"]["codexReady"]
+    assert Path("/usr/local/bin/codex").stat().st_ino==original
     info=rpc("agent",op="status")
     assert info["installed"] and info["apiVersion"]=="4.2" and info["fullAccess"]
     assert info["persistentSupported"] and not info["persistentId"]

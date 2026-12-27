@@ -3,13 +3,13 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths: ['server/**','site/**','tests/**','scripts/update_models.py','scripts/check_models_edge.py','manifest.json','scripts/smoke.py','.github/workflows/bridge.yml']
+    paths: ['server/**','site/**','tests/**','scripts/update_models.py','scripts/check_models_edge.py','manifest.json','scripts/smoke.py','scripts/package_site.py','.github/workflows/bridge.yml']
 permissions:
   contents: read
 jobs:
   verify:
     runs-on: ubuntu-22.04
-    timeout-minutes: 12
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v5
         with:
@@ -19,6 +19,10 @@ jobs:
           python-version: '3.12'
       - run: python3 -m pip install --disable-pip-version-check -r site/requirements.txt
       - run: python3 -B -m unittest discover -s tests -v
+      - name: Validate independent site archive
+        run: |
+          python3 -B scripts/package_site.py out-site
+          python3 -B -c "import sys,pathlib; sys.path.insert(0,'server'); import deploy; p=next(pathlib.Path('out-site').glob('*.tar.gz')); data=p.read_bytes(); assert deploy.package_files(data,deploy.digest(data))"
       - name: Check model upgrade manifest and encoded model routes
         run: |
           test -x /usr/sbin/nginx || (sudo apt-get update && sudo apt-get install -y nginx-light)

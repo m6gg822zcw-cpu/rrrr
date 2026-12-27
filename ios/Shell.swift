@@ -120,6 +120,7 @@ struct Console:View {
         do {
             try FileManager.default.createDirectory(at:path.deletingLastPathComponent(),withIntermediateDirectories:true)
             try mark("launching")
+            try await SitePackage.checkImport()
             var timer = GrantCountdown()
             let start = ContinuousClock.now
             timer.restart(at: start)
@@ -222,7 +223,7 @@ struct Home:View {
                                 }.accessibilityLabel("添加服务器或刷新状态")
                             }
                             Spacer()
-                            Text("Y U N D U    ✦    4 . 2 . 3").font(.system(size:11,weight:.semibold)).foregroundStyle(Color.cream)
+                            Text("Y U N D U    ✦    4 . 3 . 0").font(.system(size:11,weight:.semibold)).foregroundStyle(Color.cream)
                             Text("云渡").font(.system(size:47,weight:.semibold,design:.serif)).tracking(6).shadow(radius:12)
                             HStack(spacing:8) {
                                 Circle().fill(hub.active==nil ? Color.dusk:hub.issue != nil ? .orange:hub.ready ? .mint:.cream).frame(width:7,height:7)
@@ -253,7 +254,7 @@ struct Home:View {
             Button { hub.edit() } label: { Label("连接服务器",systemImage:"plus") }.buttonStyle(Gilt())
             Kicker("第一次使用")
             FirstStep(n:"01",title:"连接自己的主机",note:"填写 SSH 地址和凭据，核对服务器指纹。")
-            FirstStep(n:"02",title:"一键部署或接入旧站",note:"识别已有云渡，保留账号、密钥和住宅 IP 绑定。新站支持用公网 IPv4 签发证书。")
+            FirstStep(n:"02",title:"安装 Codex 或导入站点包",note:"可单独准备环境、修复工作台。新装或更新网关时从「文件」选择站点包。")
             FirstStep(n:"03",title:"在手机上指挥 Codex",note:"授权后输入指令，查看进度和改动。离开应用后，服务器仍会继续运行任务。")
             Button("查看支持的环境") { hub.tab=4 }.font(.footnote)
         }
@@ -274,8 +275,8 @@ struct Home:View {
                 Text("↓ \(rate(r.rx))    ↑ \(rate(r.tx))")
             }.font(.caption.monospacedDigit()).foregroundStyle(Color.dusk)
         }
-        if hub.health?.codex.isEmpty != false || hub.health?.site.isEmpty != false {
-            Button { hub.showDeploy=true } label: { Label("一键部署",systemImage:"shippingbox") }.buttonStyle(Gilt())
+        if hub.health?.codexReady != true || hub.health?.site.isEmpty != false {
+            Button { hub.showDeploy=true } label: { Label(hub.health?.codexReady == false ? "检查并修复 Codex" : "部署与维护",systemImage:"shippingbox") }.buttonStyle(Gilt())
         } else if hub.health?.bridge != "4.2" {
             Button { hub.showDeploy=true } label: { Label("更新 Codex 工作台至 4.2",systemImage:"arrow.down.circle") }.buttonStyle(Gilt())
         }
@@ -352,7 +353,7 @@ struct More:View {
                         LineItem(icon:"safari",title:"完整网页") { hub.open(0) }
                         LineItem(icon:"person.2",title:"账号与授权") { hub.open(1) }
                         LineItem(icon:"key",title:"创建和管理 Key") { hub.open(8) }
-                        LineItem(icon:"square.stack.3d.up",title:"模型管理",detail:"网关 3.2.4") { hub.open(10) }
+                        LineItem(icon:"square.stack.3d.up",title:"模型管理",detail:"网关 3.2.4+") { hub.open(10) }
                         LineItem(icon:"arrow.triangle.swap",title:"调度") { hub.open(3) }
                         LineItem(icon:"network",title:"网络诊断") { hub.open(2) }
                         LineItem(icon:"lock.shield",title:"住宅 IP 锁定") { hub.open(9) }
@@ -367,7 +368,7 @@ struct More:View {
                 DeviceCheck(identity: hub.grantIdentity)
                 Kicker("运行环境")
                 Text("建议使用 Ubuntu 22.04、24.04 或 Debian 12，需 systemd、Python 3.10 及以上、SSH、SFTP 和管理员权限。新站需提前在云防火墙放行 TCP 80 与 HTTPS 端口，默认 8443。请保留 SSH 登录端口。").font(.footnote).foregroundStyle(Color.dusk).lineSpacing(4)
-                Text("云渡 4.2.3 (425)   ·   内置网关 3.2.4").font(.caption).foregroundStyle(Color.cream)
+                Text("云渡 4.3.0 (430)   ·   独立站点包").font(.caption).foregroundStyle(Color.cream)
             }.frame(maxWidth:740).padding(22)
         }
     }

@@ -1,4 +1,4 @@
-import json, hashlib, shutil, tarfile
+import json, shutil
 from pathlib import Path
 out = Path(".build/Bundled")
 if out.exists():
@@ -20,14 +20,4 @@ for file in ("agent.py","deploy.py"):
     src=Path("server",file)
     compile(src.read_bytes(),file,"exec")
     shutil.copy(src,out/(file+".txt"))
-with tarfile.open(out/"site.tar.gz","w:gz",format=tarfile.USTAR_FORMAT) as tar:
-    for file in sorted(Path("site").rglob("*")):
-        if file.is_dir() or "__pycache__" in file.parts or file.suffix==".pyc":
-            continue
-        assert not file.is_symlink() and not set(file.parts)&{"private","state","studio-data","tls",".env",".git","egress-state","egress-control"}
-        assert file.suffix not in (".pem",".key",".sqlite",".db",".p12")
-        info=tar.gettarinfo(str(file),str(file.relative_to("site")))
-        info.uid=info.gid=info.mtime=0
-        info.uname=info.gname=""
-        with file.open("rb") as f: tar.addfile(info,f)
-print("Payload",hashlib.sha256((out/"site.tar.gz").read_bytes()).hexdigest())
+print("App resources prepared without any site bundle")

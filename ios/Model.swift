@@ -55,6 +55,8 @@ struct SystemReading: Decodable {
     struct Service: Decodable { let name, state: String }
     let site, origin, codex: String
     let bridge: String?
+    let codexReady: Bool?
+    let codexIssue: String?
     let cpu, memory, disk: Double
     let uptime, rx, tx, tlsDays: Int
     let backup: Bool
@@ -182,7 +184,8 @@ actor Channel {
         try await ssh.upload(data,to:".yundu4/inbox/"+id+".bin")
         return id
     }
-    func deploy(_ action: String, extra: [String:Any] = [:]) async throws -> Response {
+    func deploy(_ action: String, extra: [String:Any] = [:], package: VerifiedSite? = nil,
+                progress: (@Sendable (Int) async -> Void)? = nil) async throws -> Response {
         var data=extra
         data["action"]=action
         if action != "status" {
@@ -190,9 +193,17 @@ actor Channel {
             data["origin"]=server.base
             if !sudo.isEmpty && server.user != "root" { data["sudoPassword"]=sudo }
         }
+        data.removeValue(forKey:"sha256")
+        data.removeValue(forKey:"packageId")
         if action=="upgrade" || action=="install" {
-            data["sha256"]=try await sync("site.tar.gz",to:"site.tar.gz")
-        }
+            guard let package else { throw Notice("请先选择并核对站点部署包。") }
+            try ensureActive()
+            let id = UUID().uuidString
+            try await ssh.upload(package.archive.bytes, to:".yundu4/inbox/"+id+".bin", progress:progress)
+            try ensureActive()
+            data["packageId"] = id
+            data["sha256"] = package.archive.digest
+        } else if package != nil { throw Notice("此操作不使用站点部署包。") }
         let bytes=try await rpc("deploy",data)
         return try JSONDecoder().decode(Response.self,from:bytes)
     }
@@ -217,6 +228,7 @@ struct WebTarget: Identifiable {
     @Published var channel: Channel?
     @Published var ready=false
     @Published var busy=false
+    @Published private(set) var uploadPercent: Int?
     @Published var locked=false
     @Published var lockOn=UserDefaults.standard.bool(forKey:"lock") {
         didSet { UserDefaults.standard.set(lockOn,forKey:"lock") }
@@ -272,7 +284,7 @@ struct WebTarget: Identifiable {
         guard !locked && !suspended else { return }
         let previous=channel
         generation=UUID();polling=nil;forceNext=false
-        selected=s?.id; channel=nil; health=nil; job=nil; ready=false; busy=false; issue=nil
+        selected=s?.id; channel=nil; health=nil; job=nil; ready=false; busy=false; uploadPercent=nil; issue=nil
         tab=0; web=nil; tick = .distantPast; persist()
         Task { await previous?.close() }
     }
@@ -348,12 +360,19 @@ struct WebTarget: Identifiable {
         } catch is CancellationError { return }
         catch { if polling == token && !Task.isCancelled { issue=error.localizedDescription } }
     }
-    func run(_ action:String,extra:[String:Any]) async {
+    private func progress(_ percent: Int, for link: Channel) {
+        if channel === link && busy { uploadPercent = percent }
+    }
+    func run(_ action:String,extra:[String:Any],target:Server,package:VerifiedSite?) async {
         guard !locked, !suspended, !busy, job?.busy != true, let link=channel, ready else { return }
+        guard active == target, link.server == target else { issue="服务器已切换，请重新确认。"; return }
         polling=nil; busy=true; issue=nil
-        defer { if channel === link { busy=false } }
+        uploadPercent = package == nil ? nil : 0
+        defer { if channel === link { busy=false; uploadPercent=nil } }
         do {
-            let r=try await link.deploy(action,extra:extra)
+            let r=try await link.deploy(action,extra:extra,package:package) { [weak self] value in
+                await self?.progress(value, for:link)
+            }
             guard channel === link else { return }
             forceNext=true; job=r.job; tick = .distantPast
         } catch {

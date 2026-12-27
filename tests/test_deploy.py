@@ -18,23 +18,26 @@ sys.path.insert(0, str(SHIP / "server"))
 import deploy as d
 
 
-def archive(entries=None):
+def archive(entries=None, *, version="3.2.4", edits=None, mutate=None):
+    if entries is None:
+        files={name:(SHIP/"site"/name).read_bytes() for name in sorted(d.SITE_FILES)}
+        files["operations.py"]=files["operations.py"].replace(b'release="3.2.4"',b'release="'+version.encode()+b'"')
+        files.update(edits or {})
+        files[d.PACKAGE_MANIFEST]=d.encode({"format":"yundu-site-v1","version":version,"files":d.hash_map(files)})
+        if mutate:
+            mutate(files)
+        entries=list(files.items())
     data = io.BytesIO()
-    with tarfile.open(fileobj=data, mode="w:gz") as tf:
-        if entries is None:
-            for path in sorted((SHIP/"site").rglob("*")):
-                if path.is_file() and "__pycache__" not in path.parts:
-                    tf.add(path, arcname="./"+str(path.relative_to(SHIP/"site")), recursive=False)
-        else:
-            for name, payload in entries:
-                info = tarfile.TarInfo(name)
-                if payload is None:
-                    info.type = tarfile.SYMTYPE
-                    info.linkname = "../escape"
-                    tf.addfile(info)
-                else:
-                    info.size = len(payload)
-                    tf.addfile(info, io.BytesIO(payload))
+    with tarfile.open(fileobj=data, mode="w:gz",format=tarfile.USTAR_FORMAT) as tf:
+        for name, payload in entries:
+            info = tarfile.TarInfo(name)
+            if payload is None:
+                info.type = tarfile.SYMTYPE
+                info.linkname = "../escape"
+                tf.addfile(info)
+            else:
+                info.size = len(payload)
+                tf.addfile(info, io.BytesIO(payload))
     return data.getvalue()
 
 
@@ -111,6 +114,93 @@ class Deploy(unittest.TestCase):
                 d.unpack(blob,self.site,d.digest(blob))
         self.assertFalse((self.base/"escape").exists())
         self.assertFalse(list(self.site.iterdir()))
+
+    def test_reject_invalid_package_before_any_extraction(self):
+        original=archive()
+        cases=[
+            original[:-4], original+original,
+            archive([("gateway.py",b"first"),("gateway.py",b"second")]),
+            archive([("gateway.py",None)]),
+            archive(mutate=lambda files:files.pop(d.PACKAGE_MANIFEST)),
+            archive(mutate=lambda files:files.update({"web/app.js":b"tampered"})),
+            archive(mutate=lambda files:files.update({d.PACKAGE_MANIFEST:b'{"format":"v1","format":"v2"}'})),
+            archive(version="3.2.3"),
+            archive(version="3.2.5",edits={"operations.py":b'release="3.2.6"'}),
+            archive(version="3.2.5",edits={"manage.py":b"# changed installer"}),
+            archive(version="3.2.5",edits={"Dockerfile":b"# changed image"}),
+            archive(version="3.2.5",edits={"web/.env":b"no"}),
+        ]
+        for idx,blob in enumerate(cases):
+            with self.subTest(case=idx), self.assertRaises(d.Fault):
+                d.unpack(blob,self.site,d.digest(blob))
+            self.assertFalse(list(self.site.iterdir()))
+
+    def test_site_upload_is_one_shot_and_bound_to_transfer(self):
+        ident=str(uuid.uuid4()).upper()
+        payload=b"one"
+        req=dict(packageId=ident,sha256=d.digest(payload))
+        upload=self.ssh/"inbox"/(ident+".bin")
+        upload.write_bytes(payload)
+        (self.ssh/"site.tar.gz").write_bytes(payload)
+        with self.assertRaises(d.Fault):
+            d.consume_package(dict(req,packageId="../private"))
+        self.assertTrue(upload.is_file())
+        self.assertEqual(d.consume_package(req),payload)
+        self.assertFalse(upload.exists())
+        with self.assertRaises(d.Fault):
+            d.consume_package(req)
+        upload.write_bytes(b"other")
+        with self.assertRaisesRegex(d.Fault,"校验"):
+            d.consume_package(req)
+        self.assertFalse(upload.exists())
+
+    def test_empty_host_dependencies_do_not_install_codex_or_site(self):
+        d.ROOT.mkdir()
+        d.JOB.update(logs=[])
+        with patch.object(d,"discover",return_value=None),patch.object(d,"setup_codex") as setup, \
+             patch.object(d,"fresh") as fresh,patch.object(d,"apt") as apt,patch.object(d,"run",return_value="ok") as run, \
+             patch.object(d.shutil,"which",return_value="/usr/bin/found"),patch.object(Path,"is_file",return_value=True):
+            d.process({"action":"environment"},self.base)
+            setup.assert_not_called()
+            fresh.assert_not_called()
+            apt.assert_not_called()
+            self.assertTrue(all(c.args[:2] in (("git","--version"),("bwrap","--version"),
+                    ("docker","compose"),("docker","info")) for c in run.call_args_list))
+        with patch.object(d,"discover",return_value=self.site),patch.object(d,"prepare_environment") as prep:
+            with self.assertRaisesRegex(d.Fault,"已有站点"):
+                d.process({"action":"environment"},self.base)
+            prep.assert_not_called()
+
+    def test_install_requires_verified_file_and_empty_host(self):
+        d.ROOT.mkdir()
+        d.JOB.update(logs=[])
+        q=dict(action="install",origin="https://example.com",agree=True,
+               adminPassword="Very-long-fake",email="user@example.com")
+        with patch.object(d,"setup_codex") as setup,patch.object(d,"fresh") as fresh:
+            with patch.object(d,"discover",return_value=self.site),self.assertRaisesRegex(d.Fault,"已有站点"):
+                d.process(q,self.base)
+            self.site.rmdir()
+            (self.base/"site.tar.gz").write_bytes(b"broken")
+            with patch.object(d,"discover",return_value=None),self.assertRaisesRegex(d.Fault,"损坏"):
+                d.process(dict(q,sha256=d.digest(b"broken")),self.base)
+            setup.assert_not_called()
+            fresh.assert_not_called()
+
+    def test_upgrade_consumes_only_selected_file_on_submission(self):
+        self.mock_site()
+        blob=archive()
+        ident=str(uuid.uuid4()).upper()
+        req=dict(action="upgrade",packageId=ident,sha256=d.digest(blob),site=str(self.site))
+        upload=self.ssh/"inbox"/(ident+".bin")
+        upload.write_bytes(blob)
+        with patch.object(Path,"is_dir",return_value=True),patch.object(d,"run",return_value=""):
+            with self.assertRaisesRegex(d.Fault,"选择"):
+                d.kickoff({"action":"upgrade","sha256":req["sha256"]})
+            result=d.kickoff(req)
+        self.assertFalse(upload.exists())
+        staged=d.RUN/result["job"]["id"]
+        self.assertEqual((staged/"site.tar.gz").read_bytes(),blob)
+        self.assertFalse((staged/"agent.py").exists())
 
     def test_host_and_password(self):
         q = dict(origin="https://API.Example.com:8443/nebula/",agree=True,
@@ -265,6 +355,33 @@ class Deploy(unittest.TestCase):
         self.assertEqual(d.code(self.site),code)
         self.assertEqual(d.code(d.WORK),code)
 
+    def test_package_upgrade_forward_only_and_rollback_preserves_drafts(self):
+        self.legacy()
+        def install(version):
+            data=archive(version=version)
+            d.change(self.site,dict(action="upgrade",sha256=d.digest(data)),data)
+        with patch.object(d,"verify"), patch.object(d,"dc"):
+            install("3.2.4")
+            install("3.3.0")
+            self.assertEqual(d.code(self.site),d.code(d.WORK))
+            with self.assertRaisesRegex(d.Fault,"禁止降级"):
+                install("3.2.4")
+            draft=d.WORK/"operations.py"
+            draft.write_text("# local unpublished change")
+            install("3.4.0")
+            self.assertEqual(draft.read_text(),"# local unpublished change")
+            with self.assertRaisesRegex(d.Fault,"先合并"):
+                d.change(self.site,dict(action="publish"),None)
+            d.change(self.site,dict(action="rollback"),None)
+            self.assertEqual(d.site_version((self.site/"operations.py").read_bytes()),(3,3,0))
+            self.assertEqual(draft.read_text(),"# local unpublished change")
+            install("3.4.0")
+            self.assertEqual(draft.read_text(),"# local unpublished change")
+            (self.site/"gateway.py").write_text("# deployed custom")
+            with self.assertRaisesRegex(d.Fault,"本地定制"):
+                install("3.5.0")
+            self.assertEqual((self.site/"gateway.py").read_text(),"# deployed custom")
+
     def test_stale_job_recovers_after_reboot(self):
         d.ROOT.mkdir()
         d.JOB.update(id=uuid.uuid4().hex,action="install",logs=[])
@@ -318,7 +435,7 @@ class Deploy(unittest.TestCase):
     def test_ssh_job_runs_offline_after_return(self):
         self.mock_site()
         (self.ssh/"agent.py").write_bytes(b"placeholder")
-        q=dict(action="install", site=str(self.site), sudoPassword="SECRET")
+        q=dict(action="codex", site=str(self.site), sudoPassword="SECRET")
         with patch.object(d.os,"getuid",return_value=0),patch.object(Path,"is_dir",return_value=True), \
                patch.object(d,"run",return_value="") as command:
             result=d.request(q)

@@ -43,7 +43,7 @@ for attempt in 1 2 3; do
     echo "Foreground cycle $attempt completed with PID $pid"
 done
 mkdir -p out
-xcrun simctl io "$id" screenshot out/YunDu-4.2.3-iPhone.png
+xcrun simctl io "$id" screenshot out/YunDu-4.3.0-iPhone.png
 xcrun simctl terminate "$id" com.rfjiuguan.yundu.console
 data=$(xcrun simctl get_app_container "$id" "$bundle" data)
 marker="$data/Documents/navigation-check"
@@ -70,7 +70,7 @@ xcrun simctl terminate "$id" "$bundle"
 # A separate process must report success after returning from risk confirmation.
 # Never reuse the navigation check's marker or accept a crash followed by relaunch.
 marker="$data/Documents/grant-check"
-rm -f "$data/Documents/biometry-negative"
+rm -f "$data/Documents/biometry-negative" "$data/Documents/long-prompt"
 rm -f "$marker"
 pid=$(SIMCTL_CHILD_YUNDU_GRANT_CHECK=1 xcrun simctl launch "$id" "$bundle" | awk '{print $NF}')
 [[ "$pid" =~ ^[0-9]+$ ]]
@@ -99,6 +99,7 @@ if not re.fullmatch(r"Biometry callback rejected -[1-9][0-9]*\n?", result):
 print(result.rstrip())
 CALLBACK
 echo "Grant confirmation completed with the original process still running"
+grep -Fx 'Long prompt 64000 OK' "$data/Documents/long-prompt"
 xcrun simctl terminate "$id" "$bundle"
 
 # Drive the visible confirmation buttons. Only the account, transport and

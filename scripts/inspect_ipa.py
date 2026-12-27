@@ -1,4 +1,4 @@
-import hashlib,io,sys,zipfile,tarfile,struct,plistlib
+import hashlib,sys,zipfile,struct,plistlib
 from pathlib import Path
 ipa=Path(sys.argv[1])
 with zipfile.ZipFile(ipa) as z:
@@ -8,8 +8,8 @@ with zipfile.ZipFile(ipa) as z:
     assert all(n.startswith("Payload/") and ".." not in Path(n).parts for n in names)
     assert not any("_CodeSignature" in n or "embedded.mobileprovision" in n for n in names)
     p=plistlib.loads(z.read(prefix+"Info.plist"))
-    assert p["CFBundleShortVersionString"]=="4.2.3" and p["CFBundleExecutable"]=="YunDu"
-    assert str(p["CFBundleVersion"])=="425" and p["MinimumOSVersion"]=="17.0"
+    assert p["CFBundleShortVersionString"]=="4.3.0" and p["CFBundleExecutable"]=="YunDu"
+    assert str(p["CFBundleVersion"])=="430" and p["MinimumOSVersion"]=="17.0"
     assert p["DTPlatformName"]=="iphoneos" and set(p["UIDeviceFamily"])=={1,2}
     assert p["CFBundleIdentifier"]=="com.rfjiuguan.yundu.console"
     assert isinstance(p.get("NSFaceIDUsageDescription"), str) and p["NSFaceIDUsageDescription"].strip()
@@ -30,7 +30,7 @@ with zipfile.ZipFile(ipa) as z:
         assert cmd!=0x1d and size>=8 and pos+size<=len(binary)
         pos+=size
     print("Mach-O arm64 unsigned",len(binary),"bytes")
-    for item in ("hero.jpg","Assets.car","agent.py.txt","deploy.py.txt","site.tar.gz"):
+    for item in ("hero.jpg","Assets.car","agent.py.txt","deploy.py.txt"):
         b=z.read(prefix+item)
         assert len(b)>500
         print(item,len(b),hashlib.sha256(b).hexdigest())
@@ -38,10 +38,8 @@ with zipfile.ZipFile(ipa) as z:
             compile(b,item,"exec")
             assert b==Path("server",item[:-4]).read_bytes()
         if item=="hero.jpg": assert b==Path("Resources",item).read_bytes()
-    with tarfile.open(fileobj=io.BytesIO(b),mode="r:gz") as t:
-        assert {"gateway.py","manage.py","web/index.html","web/moon.png","web/app.js","compose.yaml","web/moon.webp"}<=set(t.getnames())
-        for f in t:
-            assert f.isfile() and not (set(Path(f.name).parts)&{".env","private","state","..","tls","studio-data"})
-            assert t.extractfile(f).read()==Path("site",f.name).read_bytes()
-        print(len(t.getnames()),"web and gateway resources verified")
+    assert not any(n.lower().endswith((".gz",".tgz",".tar",".zip",".tar.xz",".env",".pem",".key",".db",".py",".html",".js",".css",".yaml")) or "/site/" in n or "/web/" in n for n in names)
+    assert b"external.package.choose" in binary
+    assert b"YUNDU_LONG_CHECK" not in binary
+    print("External site picker present. No bundled site or deployment archive.")
 print("IPA SHA256",hashlib.sha256(ipa.read_bytes()).hexdigest())

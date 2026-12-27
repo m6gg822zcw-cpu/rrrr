@@ -289,7 +289,7 @@ actor RemoteSSH {
     // Restrict file transfer to paths under the SSH login directory. Temporary
     // staging plus rename avoids exposing a partial request or following a
     // pre-existing destination symlink. The app creates the parent directory.
-    func upload(_ data: Data, to path: String) async throws {
+    func upload(_ data: Data, to path: String, progress: (@Sendable (Int) async -> Void)? = nil) async throws {
         guard data.count <= 128 * 1024 * 1024 else { throw SSHFailure.dataLimit }
         let parts = path.split(separator: "/", omittingEmptySubsequences: false)
         guard !parts.isEmpty, path.utf8.count <= 1024,
@@ -318,6 +318,7 @@ actor RemoteSSH {
             do {
                 let allocator = ByteBufferAllocator()
                 var cursor = 0
+                var lastPercentage = -1
                 while cursor < data.count {
                     try check(client)
                     // Citadel sends 32,000-byte SFTP write packets. A bounded
@@ -329,6 +330,13 @@ actor RemoteSSH {
                     try await file.write(buffer, at: UInt64(cursor))
                     cursor += length
                     await activity.mark()
+                    if let progress {
+                        let percent = (100 * cursor) / data.count
+                        if percent != lastPercentage {
+                            lastPercentage = percent
+                            await progress(percent)
+                        }
+                    }
                 }
                 try await file.close()
                 try check(client)

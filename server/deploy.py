@@ -25,6 +25,7 @@ import time
 from urllib.parse import urlsplit
 import urllib.request
 import uuid
+import zlib
 
 ROOT = Path("/var/lib/yundu4-ops")
 RUN = Path("/run/yundu4-ops")
@@ -36,7 +37,7 @@ USER = "yundu-codex"
 CERT = Path("/opt/yundu4-certbot/bin/certbot")
 COD = Path("/usr/local/bin/codex")
 SSH_DIR = Path.home()/".yundu4"
-ACTIONS = {"install","codex","publish","upgrade","backup","restart","rollback"}
+ACTIONS = {"environment","install","codex","publish","upgrade","backup","restart","rollback"}
 UID = os.getuid()
 ENV = {"HOME":"/root","LANG":"C.UTF-8","DEBIAN_FRONTEND":"noninteractive",
        "PATH":"/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"}
@@ -51,6 +52,16 @@ IMAGE = "ghcr.io/mag1cfall/aistudio2api"
 SITE_323 = "730963cc148281b150567be05b8afe983afad8c19cb62833674855317ea97dd9"
 SITE_324 = "7d316c6a86f719093104e1a8fd12de88b2f0044c00d7e2c3a356e0d80e80fcd8"
 EDGE_TEMPLATE = "deploy/edge.conf.in"
+# The mobile build contains no site archive. A v1 package can update the 28
+# application files, but cannot introduce a different privileged installer,
+# host/container configuration, entry point or build script.
+PACKAGE_MANIFEST = "yundu-package.json"
+PACKAGE_LIMIT = 64_000_000
+PLATFORM_FILES = frozenset({"manage.py","Dockerfile","compose.yaml",".dockerignore",
+    "requirements.txt",EDGE_TEMPLATE,"deploy/ip-cert.sh","deploy/check_live.py",
+    "deploy/check_proxy_path.py","deploy/domain.py"})
+SITE_FILES = APP | PLATFORM_FILES
+PLATFORM_V1 = "3c0edc92e0cfc82ac710b5c797c3b1b36aeac8310c1a4fec2357d325cdb8ae12"
 OLD_MODELS = b'    location ~ "^/v1(beta)?/models/[a-zA-Z0-9][a-zA-Z0-9._()-]{0,151}(:(generateContent|streamGenerateContent|countTokens))?$" {'
 NEW_MODELS = br'    location ~ "^/v1(beta)?/models/[a-zA-Z0-9\\x80-\\xff][a-zA-Z0-9._()\\x80-\\xff-]{0,191}(:(generateContent|streamGenerateContent|countTokens))?$" {'
 JOB = {}
@@ -241,9 +252,7 @@ def health(p):
               rx=max(0,int((r2-r)/(s2-s))),tx=max(0,int((w2-w)/(s2-s))),
               site=str(p or ""),origin="",containers=[],tlsDays=-1,codex="",backup=False)
     info["bridge"] = installed_version()
-    if COD.is_file():
-        version=run(COD,"--version",required=False,timeout=3) or ""
-        info["codex"]=version if re.fullmatch(r"codex(?:-cli)? [0-9a-zA-Z.\-]+",version) else "已安装"
+    info["codex"],info["codexReady"],info["codexIssue"]=_runtime_health()
     if p:
         cfg=settings(p)
         info["origin"]=normalize(cfg.get("ORIGIN",""))[2]
@@ -299,32 +308,198 @@ def docker_install():
         run("systemctl","enable","--now","docker")
     run("docker","info","--format","{{.ServerVersion}}",error="Docker 服务不可用")
 
-def install_binary():
-    if COD.is_file():
-        require(run(COD,"--version",required=False,timeout=8),"已有 Codex 无法运行，请检查安装")
-        return
+# The Linux CLI tarball is only one executable. The code-mode host and exec
+# server have their own release assets. Always obtain them from the CLI's tag.
+_EXECUTORS = ("codex-code-mode-host", "codex-exec-server")
+_RUNTIME = (*_EXECUTORS, "codex")
+_RELEASES = "https://api.github.com/repos/openai/codex/releases/"
+_CLI_VERSION = r"[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}(?:-[a-z0-9.-]{1,32})?"
+
+def _runtime_file(name):
+    return COD.parent/name
+
+def _runtime_stamp(path):
+    st=path.lstat()
+    require(stat.S_ISREG(st.st_mode) and st.st_uid==os.geteuid() and st.st_nlink==1
+            and not st.st_mode & 0o6022, path.name+" 不是受信任的独立安装文件，请通过原安装方式修复，未覆盖")
+    return [st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns,st.st_mode]
+
+def _runtime_last():
+    try:
+        data=json.loads(read_at(ROOT,"codex-runtime.json",65536,os.geteuid()))
+        if (isinstance(data,dict) and re.fullmatch(_CLI_VERSION,str(data.get("version","")))
+                and isinstance(data.get("files"),dict)):
+            return data
+    except (OSError,ValueError,Fault):
+        pass
+    return {"files":{}}
+
+def _runtime_health():
+    # Health is polled frequently. Do not download, hash hundreds of MB or
+    # launch executors as root. Trust only an unchanged verified installation.
+    if not os.path.lexists(COD):
+        return "", False, "尚未部署 Codex 工作台"
+    last=_runtime_last()
+    changed=False
+    version="已安装"
+    try:
+        for name in ("codex",*_EXECUTORS):
+            target=_runtime_file(name)
+            if not os.path.lexists(target):
+                return version,False,"缺少 "+name+"，请在部署与维护中修复 Codex"
+            stamp=_runtime_stamp(target)
+            if not stamp[-1] & 0o001:
+                return version,False,name+" 不可执行，请修复 Codex"
+            if last["files"].get(name)!=stamp:
+                changed=True
+            elif name=="codex":
+                version="codex-cli "+last["version"]
+    except (OSError,Fault):
+        return version,False,"Codex 路径或权限异常，请检查现有安装"
+    return (version,False,"检测到未校验的 Codex 组件，请修复工作台") if changed else (version,True,"")
+
+def _cli_release():
+    # Check the existing program as the workbench user, never as root.
+    value=as_worker(COD,"--version",timeout=15,cwd="/",required=False) or ""
+    found=re.fullmatch(r"codex(?:-cli)? ("+_CLI_VERSION+r")",value)
+    require(found,"无法识别已有 Codex 版本，请通过原安装方式修复，未覆盖")
+    return found.group(1)
+
+def _release_index(version):
+    tag="rust-v"+version if version else None
+    try:
+        index=json.loads(fetch(_RELEASES+("tags/"+tag if tag else "latest"),10000000))
+    except (Fault,ValueError) as exc:
+        raise Fault("无法读取 Codex "+(version or "稳定版")+" 官方发布信息，请检查 GitHub 连通性及 API 限额") from exc
+    require(isinstance(index,dict) and isinstance(index.get("assets"),list)
+            and re.fullmatch("rust-v"+_CLI_VERSION,str(index.get("tag_name","")))
+            and (index["tag_name"]==tag if tag else not index.get("prerelease"))
+            and not index.get("draft"),"Codex 官方发布版本不匹配，未混用其他版本的组件")
+    return index["tag_name"],{a.get("name"):a for a in index["assets"] if isinstance(a,dict)}
+
+def _stage_runtime(stage,names,version):
     arch={"x86_64":"x86_64","aarch64":"aarch64","arm64":"aarch64"}.get(platform.machine())
     require(arch,"Codex 自动安装仅支持 x86_64 和 ARM64")
-    executable="codex-"+arch+"-unknown-linux-musl"
-    index=json.loads(fetch("https://api.github.com/repos/openai/codex/releases/latest",4000000))
-    item=next((x for x in index["assets"] if x["name"]==executable+".tar.gz"),None)
-    require(item and item.get("digest") and item["browser_download_url"].startswith("https://github.com/openai/codex/releases/download/"),
-            "未找到可校验的官方 Codex Linux 二进制发行文件")
-    data=fetch(item["browser_download_url"],250000000)
-    require("sha256:"+digest(data)==item["digest"],"Codex 官方文件校验失败")
-    with tarfile.open(fileobj=io.BytesIO(data),mode="r:gz") as tar:
-        files={e.name.removeprefix("./"):e for e in tar if e.isfile()}
-        member=files.get(executable)
-        require(member and member.size<500000000,"Codex 官方安装包格式变化")
-        COD.parent.mkdir(mode=0o755,parents=True,exist_ok=True)
-        for helper in ("codex-exec-server","codex-code-mode-host"):
-            target=COD.parent/helper
-            companion=files.get(helper) or files.get(helper+"-"+arch+"-unknown-linux-musl")
-            if companion and not os.path.lexists(target):
-                require(companion.size<250000000,"Codex 配套文件过大")
-                atomic(target,tar.extractfile(companion).read(),0o755)
-        atomic(COD,tar.extractfile(member).read(),0o755)
-    run(COD,"--version",error="Codex 安装验证失败")
+    triple=arch+"-unknown-linux-musl"
+    tag,assets=_release_index(version)
+    plan={n+"-"+triple+".tar.gz":{n} for n in names}
+    # Some releases only distribute the complete package. In that case,
+    # accept exactly the bin/ layout used by the official installer.
+    bundle="codex-package-"+triple+".tar.gz"
+    if not plan.keys()<=assets.keys():
+        require(bundle in assets,"此版本缺少配套执行组件，请先从官方渠道更新完整 Codex")
+        plan={bundle:set(names)}
+    for filename,want in plan.items():
+        asset=assets[filename]
+        url="https://github.com/openai/codex/releases/download/"+tag+"/"+filename
+        require(asset.get("browser_download_url")==url and
+                re.fullmatch("sha256:[a-f0-9]{64}",str(asset.get("digest",""))),
+                "Codex 官方安装文件缺少可信下载地址或 SHA-256")
+        blob=fetch(url,300000000)
+        require(asset["digest"]=="sha256:"+digest(blob),"Codex 官方组件 SHA-256 校验失败")
+        targets={("bin/"+n if filename==bundle else n+"-"+triple):n for n in want}
+        try:
+            with tarfile.open(fileobj=io.BytesIO(blob),mode="r:gz") as archive:
+                # No extractall, archive paths, links, devices or permissions are used.
+                seen=set()
+                for member in archive:
+                    name=targets.get(member.name.removeprefix("./"))
+                    if name is None:
+                        continue
+                    require(name not in seen and member.isfile() and not member.issparse()
+                            and 64<=member.size<=(550000000 if name=="codex" else 250000000),
+                            "Codex 组件类型、大小或数量异常")
+                    seen.add(name)
+                    path=stage/name
+                    with archive.extractfile(member) as src, path.open("xb") as dst:
+                        header=src.read(20)
+                        machine=62 if arch=="x86_64" else 183
+                        require(header.startswith(b"\x7fELF\x02\x01")
+                                and int.from_bytes(header[18:20],"little")==machine,
+                                "Codex 组件与服务器架构不符")
+                        dst.write(header)
+                        shutil.copyfileobj(src,dst,1024*1024)
+                        require(dst.tell()==member.size,"Codex 组件不完整")
+                        dst.flush()
+                        os.fchmod(dst.fileno(),0o755)
+                        os.fsync(dst.fileno())
+                require(seen==want,"Codex 组件不完整，请检查官方发布包布局")
+        except (tarfile.TarError,EOFError) as exc:
+            raise Fault("Codex 官方组件包无法解压") from exc
+        del blob
+    return tag.removeprefix("rust-v")
+
+def _check_runtime(version):
+    require(_cli_release()==version,"Codex 版本与执行组件不匹配")
+    server=as_worker(_runtime_file("codex-exec-server"),"--version",timeout=15,
+                     cwd="/",required=False) or ""
+    require(server.split()[-1:]==[version],"codex-exec-server 无法运行或与 Codex 版本不一致")
+    # code-mode-host uses clap without a --version flag. Its release is
+    # identified by the verified tag and payload, and --help checks spawn.
+    help_text=as_worker(_runtime_file("codex-code-mode-host"),"--help",timeout=15,
+                        cwd="/",required=False) or ""
+    require("--listen" in help_text,"codex-code-mode-host 启动检查失败，请检查服务器执行权限")
+
+def _file_sha256(path):
+    h=hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda:f.read(1024*1024),b""):
+            h.update(chunk)
+    return h.digest()
+
+def install_binary(activate=None):
+    # The worker runs with a private umask, even on a minimal Linux image.
+    if not COD.parent.exists():
+        COD.parent.mkdir(mode=0o755,parents=True)
+        COD.parent.chmod(0o755)
+    parent=COD.parent.stat()
+    require(COD.parent.resolve()==COD.parent and parent.st_uid==os.geteuid()
+            and not parent.st_mode & 0o022,"Codex 安装目录权限异常，未写入")
+    old={name:_runtime_stamp(_runtime_file(name)) for name in _RUNTIME
+         if os.path.lexists(_runtime_file(name))}
+    version=_cli_release() if "codex" in old else None
+    last=_runtime_last()
+    # Never replace a pre-existing CLI or silently upgrade it on repair.
+    need=[n for n in _RUNTIME if n not in old or (n!="codex" and (
+        version!=last.get("version") or old[n]!=last["files"].get(n)))]
+    with tempfile.TemporaryDirectory(dir=COD.parent,prefix=".yundu-codex-") as folder:
+        stage=Path(folder)
+        if need:
+            report(22,"校验并补全 Codex "+(version or "稳定版")+" 配套组件")
+            version=_stage_runtime(stage,need,version)
+        receipt=ROOT/"codex-runtime.json"
+        installed=[]
+        try:
+            for name in need:  # Commit helpers before exposing a new CLI.
+                target=_runtime_file(name)
+                if name in old:
+                    require(_runtime_stamp(target)==old[name],"安装时 Codex 组件已变化，已停止")
+                    same=_file_sha256(target)==_file_sha256(stage/name)
+                    if same and old[name][-1] & 0o001:
+                        continue
+                    require(same or old[name]==last["files"].get(name),
+                            name+" 已由其他安装程序管理，未覆盖，请通过原渠道核对版本")
+                    os.link(target,stage/(name+".previous"))
+                    os.replace(stage/name,target)
+                else:
+                    # Exclusive creation also refuses an intervening symlink.
+                    os.link(stage/name,target)
+                    (stage/name).unlink()
+                installed.append(name)
+            _check_runtime(version)
+            result={"version":version,"files":{n:_runtime_stamp(_runtime_file(n)) for n in _RUNTIME}}
+            if activate:
+                activate()
+            atomic(receipt,encode(result))
+        except Exception:
+            for name in reversed(installed):
+                target=_runtime_file(name)
+                if name in old:
+                    os.replace(stage/(name+".previous"),target)
+                else:
+                    target.unlink(missing_ok=True)
+            raise
+
 
 SERVICE="""[Unit]
 Description=Yundu 4.2 private Codex workbench
@@ -377,7 +552,6 @@ def setup_codex(agent,site):
     if (not shutil.which("git") or not shutil.which("bwrap") or
         (UID and not shutil.which("visudo")) or not Path("/etc/ssl/certs/ca-certificates.crt").exists()):
         apt("ca-certificates","git","bubblewrap",*(["sudo"] if UID else []))
-    install_binary()
     entry=account()
     require(b"--serve" in agent and b"--worker" in agent and b'VERSION = "4.2"' in agent,
             "工作台组件版本不匹配，请使用 4.2 客户端重新连接")
@@ -403,8 +577,10 @@ def setup_codex(agent,site):
             "工作副本路径或所有者异常，已停止")
     if site:
         seed(site,entry)
-    report(66 if site else 29,"校验工作台进程与本地通信")
-    install_worker(worker,unit,agent,previous,prior_unit,dirty)
+    def activate():
+        report(66 if site else 29,"执行组件已验证，校验工作台进程与本地通信")
+        install_worker(worker,unit,agent,previous,prior_unit,dirty)
+    install_binary(activate)
 
 def install_worker(worker,unit,agent,previous,prior_unit,dirty):
     svc="yundu4-codex.service"
@@ -447,12 +623,21 @@ def store(site):
 def fingerprint(hashes):
     return digest(encode(dict(sorted(hashes.items()))))
 
+def known_release(location,hashes):
+    # A workbench publish never grants the resulting code the release stamp.
+    # Only a previously verified upload (or one of the two legacy releases)
+    # can be replaced by an automatic package upgrade.
+    if fingerprint(hashes) in (SITE_323,SITE_324):
+        return True
+    record=location/"official.json"
+    return record.is_file() and json.loads(read_at(location,"official.json",16000))==hashes
+
 def refresh_models(site,previous,files,entry):
-    """Refresh unchanged working files after an official 3.2.3 -> 3.2.4 upgrade."""
+    """Advance untouched files and retain edits over package upgrades."""
     current=hash_map(files)
-    if fingerprint(previous)!=SITE_323 or fingerprint(current)!=SITE_324:
-        return
     location=store(site)
+    if previous==current or set(previous)!=APP or not known_release(location,current):
+        return
     # Keep local edits and stop a stale draft from rolling back model permissions.
     # The worker rechecks its input immediately before replacing the file.
     cmd="""import hashlib,os,pathlib,sys,tempfile
@@ -467,17 +652,19 @@ try:
 finally:
     pathlib.Path(f.name).unlink(missing_ok=True)
 """
-    unresolved={}
+    pending=location/"workspace-stale.json"
+    unresolved=json.loads(pending.read_bytes()) if pending.is_file() else {}
     for name in sorted(APP):
         if current[name]==previous[name]:
             continue
+        unresolved.pop(name,None)
         working=digest(read_at(WORK,name,owner=entry.pw_uid))
         if working==previous[name]:
             as_worker("/usr/bin/python3","-I","-c",cmd,WORK/name,working,stdin=files[name],required=False)
             working=digest(read_at(WORK,name,owner=entry.pw_uid))
         if working!=current[name]:
             unresolved[name]=working
-    atomic(location/"workspace-stale.json",encode(unresolved))
+    atomic(pending,encode(unresolved))
     atomic(location/"official.json",encode(current))
     atomic(location/"baseline.json",encode(current))
     if unresolved:
@@ -508,36 +695,77 @@ def seed(site,entry):
     atomic(binding,str(site).encode())
     atomic(base,encode(hash_map(files)))
 
-def unpack(blob,where,expected):
-    require(re.fullmatch("[0-9a-f]{64}",expected or "") and digest(blob)==expected,"安装包校验失败，请重新上传")
-    seen=set()
-    total=0
-    with tarfile.open(fileobj=io.BytesIO(blob),mode="r:gz") as tf:
-        for item in tf:
-            name=item.name.removeprefix("./")
-            if name in ("",".") and item.isdir():
-                continue
-            parts=Path(name).parts
-            require(name and not Path(name).is_absolute() and ".." not in parts and len(parts)<=6
-                    and parts[0] not in ("private","state","egress-control","egress-state","studio-data","tls",".git")
-                    and ".env" not in parts and len(seen)<1000 and len(name)<220,
-                    "不接受安装包中的路径或私有数据")
-            target=where/name
-            if item.isdir():
-                target.mkdir(mode=0o755,parents=True,exist_ok=True)
-                continue
+def site_version(payload):
+    found=re.findall(br"""(?m)^[ \t]*release[ \t]*=[ \t]*["'](3[.](?:0|[1-9][0-9]{0,3})[.](?:0|[1-9][0-9]{0,3}))["'][ \t]*,?[ \t]*$""",payload)
+    require(len(found)==1,"无法确认网关版本，已停止部署")
+    return tuple(map(int,found[0].split(b".")))
+
+def package_files(blob,expected):
+    """Authenticate transfer, then check a bounded, regular-files-only v1 USTAR."""
+    require(isinstance(expected,str) and re.fullmatch("[0-9a-f]{64}",expected)
+            and 0<len(blob)<=PACKAGE_LIMIT and digest(blob)==expected,
+            "站点安装包大小或 SHA-256 校验失败，请重新选择部署包")
+    # Bound inflation before interpreting even a single tar header. Reject
+    # concatenated streams, hidden data, sparse/PAX entries and invalid CRC.
+    try:
+        dec=zlib.decompressobj(16+zlib.MAX_WBITS)
+        raw=dec.decompress(blob,PACKAGE_LIMIT+131073)
+        require(dec.eof and not dec.unused_data and len(raw)<=PACKAGE_LIMIT+131072
+                and len(raw)%512==0,"部署包过大、未传完或包含额外内容")
+        files={}
+        pos=total=0
+        while pos<len(raw) and raw[pos:pos+512]!=bytes(512):
+            header=raw[pos:pos+512]
+            item=tarfile.TarInfo.frombuf(header,"utf-8","strict")
+            name=item.name
+            require(header[257:263]==b"ustar\0" and item.type in (tarfile.REGTYPE,tarfile.AREGTYPE)
+                    and not item.linkname and name not in files and (name in SITE_FILES or name==PACKAGE_MANIFEST),
+                    "部署包文件清单不符，禁止链接、重复项、额外目录或私有数据")
             total+=item.size
-            require(item.isfile() and not item.islnk() and item.size<=16000000 and total<=64000000
-                    and name not in seen and not target.exists(),"安装包包含重复文件、链接或超长内容")
-            seen.add(name)
-            target.parent.mkdir(mode=0o755,parents=True,exist_ok=True)
-            atomic(target,tf.extractfile(item).read(),0o644)
-    require(APP | {"manage.py","deploy/edge.conf.in","compose.yaml","Dockerfile",".dockerignore","requirements.txt"}<=seen,
-            "缺少完整 3.2.4 站点源码")
-    require(b'release="3.2.4"' in read_at(where,"operations.py"),"站点版本不匹配")
-    for p in where.rglob("*"):
-        if p.is_dir():
-            p.chmod(0o755)
+            pos+=512
+            limit=65536 if name==PACKAGE_MANIFEST else 16000000
+            require(0<=item.size<=limit and total<=PACKAGE_LIMIT and pos+item.size<=len(raw),
+                    "部署包内容缺失或超过大小限制")
+            files[name]=raw[pos:pos+item.size]
+            aligned=pos+((item.size+511)//512)*512
+            require(not any(raw[pos+item.size:aligned]),"部署包包含无效填充")
+            pos=aligned
+        require(len(raw)-pos>=1024 and not any(raw[pos:]) and set(files)==SITE_FILES|{PACKAGE_MANIFEST},
+                "请使用完整的云渡站点部署包，含 yundu-package.json")
+        def distinct(pairs):
+            fields=dict(pairs)
+            require(len(fields)==len(pairs),"部署清单存在重复字段")
+            return fields
+        manifest=json.loads(files.pop(PACKAGE_MANIFEST).decode("utf-8"),object_pairs_hook=distinct)
+    except (zlib.error,tarfile.TarError,ValueError,UnicodeError,OverflowError,RecursionError) as exc:
+        raise Fault("部署包损坏或格式不正确，请选择云渡 .tar.gz 部署包") from exc
+    hashes=hash_map(files)
+    require(type(manifest) is dict and set(manifest)=={"format","version","files"}
+            and manifest["format"]=="yundu-site-v1" and manifest["files"]==hashes,
+            "部署包清单或文件校验失败，请使用原始完整部署包")
+    require(fingerprint({k:hashes[k] for k in PLATFORM_FILES})==PLATFORM_V1,
+            "部署包的系统安装脚本或容器配置与本版部署器不匹配")
+    version=site_version(files["operations.py"])
+    require(version>=(3,2,4) and manifest["version"]==".".join(map(str,version)),
+            "部署包声明版本与站点代码不符，或版本过旧")
+    require(version!=(3,2,4) or fingerprint({k:hashes[k] for k in APP})==SITE_324,
+            "3.2.4 网关内容与发布版本不符")
+    require(b"q.model_grant(" in files["gateway.py"] and b"model_grants" in files["dispatch.py"]
+            and b"visible_catalog(" in files["native.py"],"安装包缺少模型权限管理功能")
+    validate({k:files[k] for k in APP})
+    return files
+
+def write_site(files,where):
+    require(where.is_dir() and not where.is_symlink() and not any(where.iterdir()),"部署临时目录异常")
+    for name,data in files.items():
+        target=where/name
+        if target.parent!=where:
+            target.parent.mkdir(mode=0o755,exist_ok=True)
+            target.parent.chmod(0o755)
+        atomic(target,data,0o644)
+
+def unpack(blob,where,expected):
+    write_site(package_files(blob,expected),where)
 
 def params(q):
     host,port,origin=normalize(q.get("origin",""))
@@ -643,7 +871,7 @@ def verify(site):
             time.sleep(2)
     raise Fault("容器、HTTPS 入口或未登录访问控制校验失败")
 
-def fresh(q,archive):
+def fresh(q,files):
     host,port,origin=params(q)
     require(not os.path.lexists(SITE),"目标目录已存在，禁止覆盖，请检查站点路径")
     try:
@@ -659,7 +887,7 @@ def fresh(q,archive):
     with tempfile.TemporaryDirectory(prefix=".yd-build-",dir="/opt") as td:
         src=Path(td)/"site"
         src.mkdir(mode=0o700)
-        unpack(archive,src,q["sha256"])
+        write_site(files,src)
         report(42,"安装或检查 Docker Compose")
         docker_install()
         require(not run("docker","ps","-aq","--filter","label=com.docker.compose.project=yundu"),
@@ -705,7 +933,11 @@ def snapshot(site):
     folder=location/("snapshot-"+uuid.uuid4().hex)
     folder.mkdir(mode=0o700)
     try:
-        for name,data in code(site).items():
+        sources=code(site)
+        hashes=hash_map(sources)
+        if known_release(location,hashes):
+            atomic(folder/"official.json",encode(hashes))
+        for name,data in sources.items():
             dest=folder/name
             dest.parent.mkdir(exist_ok=True)
             atomic(dest,data)
@@ -832,7 +1064,8 @@ def change_locked(site,q,archive):
         suffix=(loc/"current").read_text()
         require(re.fullmatch("snapshot-[0-9a-f]{32}",suffix),"备份标记异常")
         new=code(loc/suffix)
-        if (loc/suffix/EDGE_TEMPLATE).is_file() and fingerprint(before)==SITE_324 and fingerprint(hash_map(new))==SITE_323:
+        rollback_release=known_release(loc/suffix,hash_map(new))
+        if (loc/suffix/EDGE_TEMPLATE).is_file() and fingerprint(before)!=SITE_323 and fingerprint(hash_map(new))==SITE_323:
             model_routes(site,old,new,loc/suffix)
     else:
         if act=="publish":
@@ -844,11 +1077,12 @@ def change_locked(site,q,archive):
                 conflicts=[name for name,value in stale.items() if digest(new[name])==value and new[name]!=old[name]]
                 require(not conflicts,"请先合并工作副本的旧版改动 "+"、".join(conflicts))
         else:
-            with tempfile.TemporaryDirectory() as td:
-                unpack(archive,Path(td),q["sha256"])
-                new=code(Path(td))
-            require(fingerprint(before) in (SITE_323,SITE_324) and fingerprint(hash_map(new))==SITE_324,
-                    "现有源码有本地定制或版本不匹配，请先人工合并，已保留原站")
+            require(act=="upgrade","无效的站点操作")
+            package=package_files(archive,q.get("sha256"))
+            new={k:package[k] for k in sorted(APP)}
+            require(known_release(loc,before),"现有代码有本地定制或版本未核实，请先人工合并，已保留原站")
+            require(old==new or site_version(new["operations.py"])>site_version(old["operations.py"]),
+                    "禁止降级或以相同版本覆盖不同代码，已保留原站")
             model_routes(site,old,new)
     target={k:new[k] for k in sorted(APP)}
     validate(target)
@@ -864,42 +1098,60 @@ def change_locked(site,q,archive):
         return "源码一致，无需替换"
     else:
         verify(site)
-    if act=="upgrade":
+    if act=="upgrade" or (act=="rollback" and rollback_release):
         loc.mkdir(exist_ok=True,mode=0o700)
+        source_release=known_release(loc,before)
         atomic(loc/"official.json",encode(hash_map(target)))
-        if linked and fingerprint(previous)==SITE_323:
+        if linked and previous!=before:
+            return "网关已核对，请先合并工作台旧版改动后再发布"
+        if linked and source_release:
             try:
                 refresh_models(site,previous,target,pwd.getpwnam(USER))
             except (OSError,Fault,KeyError):
                 return "网关已更新，工作副本未同步。请更新工作台并核对副本后再发布"
-        elif linked and previous!=before:
-            return "网关版本已核对，请先合并工作台旧版改动后再发布"
     if linked:
         atomic(baseline,encode(hash_map(target)))
     if act=="publish":
         pending.unlink(missing_ok=True)
     return "代码发布完成，现有账号、配置与数据保留" if changed else "源码一致，入口验证通过"
 
+def prepare_environment():
+    report(18,"检查 CA、Git 和进程隔离工具")
+    packages=[]
+    if not Path("/etc/ssl/certs/ca-certificates.crt").is_file():
+        packages.append("ca-certificates")
+    for command,package in (("git","git"),("bwrap","bubblewrap")):
+        if not shutil.which(command,path=ENV["PATH"]):
+            packages.append(package)
+    if packages:
+        apt(*packages)
+    require(Path("/etc/ssl/certs/ca-certificates.crt").is_file(),"未找到可用 CA 证书")
+    run("git","--version",error="Git 不可用")
+    run("bwrap","--version",error="Bubblewrap 不可用")
+    report(58,"检查 Docker 与 Compose，仅在未安装 Docker 时安装")
+    docker_install()
+    run("docker","compose","version",error="Docker Compose 不可用")
+
 def process(q,folder):
     action=q["action"]
     report(8,"识别站点及运行环境")
     site=discover(q)
-    if action in ("install","codex"):
-        if action=="install" and not site:
-            params(q)
+    if action=="environment":
+        require(not site,"检测到已有站点，已停止空机环境准备")
+        prepare_environment()
+        msg="环境检查完成，未部署站点或 Codex"
+    elif action=="install":
+        require(not site and not os.path.lexists(SITE),"目标已有站点或目录，禁止覆盖，请使用更新站点或安装工作台")
+        params(q)
+        report(12,"校验上传的部署包版本、路径及文件清单")
+        files=package_files(read_at(folder,"site.tar.gz",PACKAGE_LIMIT),q.get("sha256"))
+        setup_codex(read_at(folder,"agent.py"),None)
+        site=fresh(q,files)
+        atomic(store(site)/"official.json",encode(hash_map(code(site))))
+        msg="新站及工作台安装完成，登录后配置住宅出口"
+    elif action=="codex":
         setup_codex(read_at(folder,"agent.py"),site)
-        if action=="install" and not site:
-            site=fresh(q,read_at(folder,"site.tar.gz",64000000))
-            atomic(store(site)/"official.json",encode(hash_map(code(site))))
-            msg="新站及工作台安装完成，登录后配置住宅出口"
-        else:
-            if site and action=="install" and (folder/"site.tar.gz").is_file():
-                with tempfile.TemporaryDirectory() as td:
-                    unpack(read_at(folder,"site.tar.gz",64000000),Path(td),q["sha256"])
-                    existing=hash_map(code(site))
-                    if existing==hash_map(code(Path(td))):
-                        atomic(store(site)/"official.json",encode(existing))
-            msg="工作台已就绪，已保留原站及数据" if site else "独立工作台已就绪"
+        msg="工作台已就绪，已保留原站及数据" if site else "独立工作台已就绪"
     else:
         require(site,"未定位到云渡站点，请先确认安装目录")
         if action=="backup":
@@ -913,7 +1165,7 @@ def process(q,folder):
             msg="重启并验证完成"
         else:
             require(action in ("publish","upgrade","rollback"),"未识别的操作")
-            msg=change(site,q,read_at(folder,"site.tar.gz",64000000) if action=="upgrade" else None)
+            msg=change(site,q,read_at(folder,"site.tar.gz",PACKAGE_LIMIT) if action=="upgrade" else None)
     if site:
         atomic(ROOT/("site-%d"%UID),str(site).encode())
     report(100,msg,"done")
@@ -935,6 +1187,17 @@ def worker(ident):
     finally:
         shutil.rmtree(folder,ignore_errors=True)
 
+def consume_package(q):
+    ident=q.get("packageId")
+    require(isinstance(ident,str) and re.fullmatch("[0-9A-F]{8}(?:-[0-9A-F]{4}){3}-[0-9A-F]{12}",ident),
+            "请先从文件中选择并上传独立站点部署包")
+    try:
+        data=read_at(SSH_DIR,"inbox/"+ident+".bin",PACKAGE_LIMIT,owner=UID,consume=True)
+    except OSError as exc:
+        raise Fault("未找到本次上传的部署包，请重新选择文件") from exc
+    require(data and q.get("sha256")==digest(data),"站点安装包校验失败，请重新上传")
+    return data
+
 def kickoff(q):
     global JOB
     require(q.get("action") in ACTIONS,"未知部署操作")
@@ -954,15 +1217,19 @@ def kickoff(q):
         folder.mkdir(mode=0o700)
         try:
             act=q["action"]
+            if act in ("install","upgrade"):
+                data=consume_package(q)
+                site=discover(q)
+                if act=="install":
+                    require(not site and not os.path.lexists(SITE),"检测到已有站点或目录，禁止覆盖")
+                    params(q)
+                else:
+                    require(site,"未找到可更新的站点，请核对安装目录")
+                atomic(folder/"site.tar.gz",data)
+            else:
+                require("packageId" not in q and "sha256" not in q,"此操作不接受站点部署包")
             if act in ("install","codex"):
                 atomic(folder/"agent.py",read_at(SSH_DIR,"agent.py",1000000,UID))
-            new_install=act=="install" and not discover(q)
-            if new_install:
-                params(q)
-            if act=="upgrade" or new_install or (act=="install" and q.get("sha256")):
-                data=read_at(SSH_DIR,"site.tar.gz",64000000,UID)
-                require(q.get("sha256")==digest(data),"站点安装包校验失败")
-                atomic(folder/"site.tar.gz",data)
             atomic(folder/"job.py",Path(__file__).read_bytes())
             atomic(folder/"request.json",encode(dict(uid=UID,q=q)))
             JOB=dict(id=ident,action=act,logs=[])

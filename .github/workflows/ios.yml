@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths: ['ios/**','project.yml','site/**','Resources/**','server/**','scripts/build.sh','scripts/inspect_ipa.py','scripts/prepare.py']
+    paths: ['ios/**','project.yml','Resources/**','server/**','scripts/build.sh','scripts/inspect_ipa.py','scripts/prepare.py']
 permissions:
   contents: read
 concurrency:
@@ -11,7 +11,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'push' }}
 jobs:
   build:
-    runs-on: ${{ github.run_attempt == 1 && 'macos-15' || 'macos-26' }}
+    runs-on: ${{ github.run_attempt == 1 && 'macos-26' || 'macos-15' }}
     timeout-minutes: 45
     env:
       LC_ALL: en_US.UTF-8
@@ -41,7 +41,7 @@ jobs:
       - uses: actions/upload-artifact@v6
         if: hashFiles('out/*.ipa') != ''
         with:
-          name: YunDu-4.2.3-unsigned
+          name: YunDu-4.3.0-unsigned
           path: out/*
           if-no-files-found: error
           retention-days: 7

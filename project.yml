@@ -38,8 +38,8 @@ targets:
       path: .build/Info.plist
       properties:
         CFBundleDisplayName: 云渡
-        CFBundleShortVersionString: "4.2.3"
-        CFBundleVersion: "425"
+        CFBundleShortVersionString: "4.3.0"
+        CFBundleVersion: "430"
         NSFaceIDUsageDescription: 解锁云渡，并在你确认风险后授予 Codex 限时或长期完全访问权限
         NSLocalNetworkUsageDescription: 连接你选择的局域网服务器
         UILaunchScreen:
@@ -59,8 +59,8 @@ targets:
         TARGETED_DEVICE_FAMILY: "1,2"
         SUPPORTS_MACCATALYST: NO
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
-        MARKETING_VERSION: "4.2.3"
-        CURRENT_PROJECT_VERSION: 425
+        MARKETING_VERSION: "4.3.0"
+        CURRENT_PROJECT_VERSION: 430
     scheme:
       gatherCoverageData: false
       testTargets:

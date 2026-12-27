@@ -296,7 +296,7 @@ class RPC:
             cwd=self.root, env=env, limit=8 * 1024**2, start_new_session=True)
         self.reader = asyncio.create_task(self.listen())
         try:
-            await self.call("initialize", {"clientInfo": {"name":"yundu_ios", "version":"4.2.0"}})
+            await self.call("initialize", {"clientInfo": {"name":"yundu_ios", "version":"4.3.0"}})
         except (SafeError, ConnectionError, asyncio.TimeoutError):
             if self.mode == "full":
                 raise SafeError("无法启动完全访问。请检查独立用户、Linux 命名空间和 Codex 版本。") from None
@@ -310,6 +310,11 @@ class RPC:
         await self.proc.stdin.drain()
 
     async def call(self, method, params, timeout=35):
+        if method in ("turn/start", "turn/steer"):
+            for name in ("codex-code-mode-host", "codex-exec-server"):
+                path = Path(BINARY).with_name(name)
+                require(path.is_file() and os.access(path, os.X_OK),
+                        "执行组件 " + name + " 缺失或不可运行。请在「部署与维护」中安装或修复 Codex，再重试。")
         self.count += 1
         number = self.count
         future = self.pending[number] = asyncio.get_running_loop().create_future()
