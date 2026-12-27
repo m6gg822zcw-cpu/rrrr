@@ -1,0 +1,208 @@
+/* Task-local, same-origin interactive window. */
+dialog.ydv {
+  color:#f9f7ff;
+  width:min(1120px,96vw);
+  max-width:none;
+  height:93vh;
+  height:93dvh;
+  max-height:none;
+  overflow:hidden;
+  background:linear-gradient(145deg,#252542,#11182e 72%);
+  border:1px solid #eac99654;
+  box-shadow:0 12px 50px #03061799;
+  padding:15px;
+  margin:auto;
+  border-radius:20px;
+}
+.ydv[open] {
+  display:grid;
+  grid-template-rows:auto auto auto minmax(0,1fr) auto;
+  gap:8px;
+}
+body:has(.ydv[open]) { overflow:hidden }
+.ydv::backdrop { background:#090a1ccc; backdrop-filter:blur(8px) }
+.ydvTop,.ydvControls {
+  display:flex;
+  align-items:center;
+  gap:7px;
+  min-width:0;
+}
+.ydvTop h2 {
+  font:600 19px/1.4 var(--song,serif);
+  color:#ffe8bc;
+  margin:0;
+}
+.ydvStatus { flex:1; color:#c9c6e6; font-size:12px }
+.ydv button {
+  min-width:0;
+  min-height:40px;
+  border-radius:11px;
+  padding:0 13px;
+  font-size:14px;
+  line-height:1.2;
+  background:#353856;
+  border:1px solid #ffffff17;
+  color:#f4f3ff;
+  cursor:pointer;
+}
+.ydv button:disabled { opacity:.55; cursor:default }
+.ydv button:focus-visible { outline:2px solid #ffe8bc }
+.ydv button.ydvExit,.ydv button.ydvType,.ydvPrompt button:last-child {
+  color:#281d35;
+  background:linear-gradient(110deg,#ffecc4,#f5ca99);
+}
+.ydvSource,.ydvHelp {
+  margin:0;
+  overflow-wrap:anywhere;
+  font:13px/1.45 system-ui,sans-serif;
+}
+.ydv p.ydvSource { color:#ffd8a9; font-family:ui-monospace,monospace; max-height:3em; overflow:auto }
+.ydv p.ydvSource.trusted { color:#a2ecd9 }
+.ydv p.ydvHelp { color:#d0d4e8; font-size:12px }
+.ydvFrame { position:relative; background:#0e1020; overflow:hidden; border-radius:12px }
+.ydvScroll {
+  display:flex;
+  position:absolute;
+  inset:0;
+  overflow:auto;
+  overscroll-behavior:contain;
+  scrollbar-width:thin;
+  scrollbar-color:#b0aed4 #171c30;
+}
+.ydvCanvas {
+  touch-action:none;
+  display:block;
+  flex:none;
+  margin:auto;
+  width:auto; height:auto;
+  max-width:100%; max-height:100%;
+  user-select:none;
+  -webkit-touch-callout:none;
+  -webkit-user-select:none;
+  cursor:default;
+}
+.ydvScroll[data-size="2"] .ydvCanvas {width:200%;max-width:none;max-height:none}
+.ydvScroll[data-size="3"] .ydvCanvas {width:300%;max-width:none;max-height:none}
+.ydvScroll.move canvas { cursor:grab }
+.ydvScroll.move canvas:active { cursor:grabbing }
+.ydvWait,.ydvPrompt {
+  display:grid; place-items:center;
+  position:absolute; inset:0;
+  padding:20px;
+  text-align:center;
+  font-size:14px;
+  color:#d9dbf3;
+}
+.ydvPrompt { background:#060817c4; overflow:auto }
+.ydvPrompt div { background:#1f243a; padding:16px; border-radius:14px; max-width:28rem }
+.ydvPrompt p { white-space:pre-wrap; overflow-wrap:anywhere; margin:10px 0 }
+.ydvPrompt button { margin:4px }
+.ydv [hidden] { display:none!important }
+.ydvControls { justify-content:center; position:relative; gap:6px }
+.ydvControls button[aria-pressed="true"] { background:#434f67; color:#a2ecd9 }
+.ydvControls button[data-ydkey="Backspace"] { font-size:18px }
+.ydv textarea.ydvIME {
+  position:absolute;
+  left:50%; bottom:0;
+  width:1px; height:1px; min-height:0;
+  padding:0; border:0;
+  font-size:16px;
+  opacity:0;
+  pointer-events:none;
+  resize:none;
+}
+.ydvControls:focus-within:has(.ydvIME:focus) button.ydvType { box-shadow:0 0 0 2px #8ce5df }
+@media (max-width:720px), (max-height:520px) {
+  dialog.ydv {
+    width:100vw; height:100vh; height:100dvh;
+    border:none; border-radius:0;
+    padding:calc(8px + env(safe-area-inset-top)) calc(10px + env(safe-area-inset-right))
+      calc(8px + env(safe-area-inset-bottom)) calc(10px + env(safe-area-inset-left));
+    gap:6px;
+  }
+  .ydv button { padding:0 9px; min-height:42px; font-size:13px }
+  .ydvTop h2 { font-size:17px }
+  .ydvControls button { flex:1 1 40px; padding:0 2px }
+  .ydvControls .ydvPan { flex:1.4 0 60px }
+  .ydvTop,.ydvControls { gap:5px }
+}
+@media (max-height:520px) {
+  .ydv p.ydvHelp,.ydv p.ydvSource { font-size:11px }
+  .ydv button { min-height:32px }
+}
+
+/* Keep the paste target within reach when the phone keyboard covers the bottom controls. */
+.ydvAssist,.ydvGuide,.ydvPastePanel,.ydvPasteRow { min-width:0 }
+.ydvGuide,.ydvPasteRow { display:flex; align-items:center; gap:8px }
+.ydvGuide { justify-content:space-between }
+.ydv button.ydvPaste,.ydv button.ydvFill {
+  flex:none;
+  display:inline-flex;
+  align-items:center;
+  justify-content:center;
+  gap:5px;
+  min-width:56px;
+  font-weight:600;
+  color:#281d35;
+  background:linear-gradient(112deg,#fff0c8,#f3c599);
+}
+.ydv button.ydvPaste { min-width:80px }
+.ydv button.ydvAbort { flex:none; min-width:50px }
+.ydv .ydvPasteNote {
+  margin:0 0 6px;
+  color:#ffe1b0;
+  font:13px/1.5 system-ui,sans-serif;
+}
+.ydv input.ydvClip {
+  flex:1 1 0;
+  min-width:0;
+  width:0;
+  height:44px;
+  padding:0 11px;
+  border:1px solid #b7acdc70;
+  color:#fbf7ff;
+  caret-color:#ffe1b0;
+  background:#0f172b;
+  border-radius:11px;
+  font:16px/1.3 system-ui,sans-serif;
+  -webkit-user-select:text;
+  -webkit-touch-callout:default;
+  user-select:text;
+}
+.ydv input.ydvClip::placeholder { color:#afb7d4; font-size:14px }
+.ydv input.ydvClip:focus { outline:2px solid #ffe1b5; outline-offset:-1px }
+.ydvControls[inert] { opacity:.5; pointer-events:none }
+.ydvScroll[inert] { pointer-events:none }
+@media(max-height:520px) {
+  .ydv input.ydvClip { height:36px }
+  .ydv .ydvPasteNote { font-size:12px; margin-bottom:3px }
+}
+
+.ydvHandoff {
+  position:absolute; inset:0; display:grid; place-items:center; overflow:auto;
+  padding:15px; text-align:center;
+  background:radial-gradient(ellipse at 50% 35%,#39345b 0,#1b203b 55%,#11152b 100%);
+}
+.ydvHandoff > div { width:min(100%,22em); line-height:1.65; color:#e0e2f5 }
+.ydvHandoff strong { display:block; font:600 19px/1.4 var(--song,serif); color:#ffe6b8 }
+.ydvHandoff p { margin:10px auto 16px; font-size:14px; max-width:19em }
+.ydvHandoff button { margin:4px }
+.ydv button.ydvFold { background:linear-gradient(105deg,#fff0cf,#f4c697); color:#2a2139 }
+.ydvHandoff i {
+  display:block; width:54px; height:54px; margin:0 auto 18px;
+  border-radius:50%; border:1px solid #ffe4af44;
+  box-shadow:inset 7px -4px 0 #ffe4af,0 0 32px #ffc78422;
+}
+.ydvHandoff i::after {
+  content:"✦"; color:#ffe6b8; display:block; font:20px/1 sans-serif;
+  transform:translate(17px,-4px); text-shadow:0 0 9px #ffd890;
+}
+@media (prefers-reduced-motion:no-preference) {
+  .ydvHandoff:not(.slow) i { animation:ydMoonFloat 2.2s ease-in-out infinite alternate }
+  @keyframes ydMoonFloat { to { transform:translateY(-5px) rotate(16deg); filter:brightness(1.2) } }
+}
+@media (max-height:520px) {
+  .ydvHandoff i { display:none }
+  .ydvHandoff { padding:6px }
+  .ydvHandoff p { margin:5px auto }
+}

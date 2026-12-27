@@ -1,0 +1,17 @@
+*
+!studio_admin.py
+!gateway.py
+!egress.py
+!proxy_transport.py
+!monitor.py
+!operations.py
+!dispatch.py
+!inspector.py
+!vitals.py
+!netcheck.py
+!network_setup.py
+!requirements.txt
+!Dockerfile
+!account_routes.py
+!route_lock.py
+!native.py

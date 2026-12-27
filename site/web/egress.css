@@ -1,0 +1,209 @@
+/* Gemini network settings share the console's moonlit palette and type scale. */
+#main > .link + .egress .page { margin-top: 10px }
+.egress { --eg-inset: clamp(18px, 2.6vw, 28px); --eg-gap: 18px }
+.egress .page h1 { letter-spacing: .035em }
+.egress .page p { max-width: min(95%, 42em) }
+.egress .alert { line-height: 1.65 }
+.eg-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1.44fr) minmax(290px, 1fr);
+  gap: var(--eg-gap);
+  align-items: start;
+}
+.egress .card {
+  min-width: 0;
+  margin: 0;
+  padding: var(--eg-inset);
+  background: linear-gradient(118deg, #252b49ec, #171d35f5 85%);
+  backdrop-filter: blur(22px);
+  -webkit-backdrop-filter: blur(22px);
+}
+.egress .section { margin-bottom: 14px; gap: 8px }
+.egress .section .link { font-size: 14px; min-height: 40px }
+.egress p { font-size: 13px; line-height: 1.65 }
+.egress .eg-detail { margin-top: 10px; color: #b8bfdc }
+.eg-protocol {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0,1fr));
+  gap: 4px;
+  border: 1px solid #ede1ff24;
+  border-radius: 13px;
+  padding: 4px;
+  background: #0d132879;
+}
+.eg-protocol button {
+  font-size: 14px;
+  border-radius: 9px;
+  min-height: 44px;
+  color: #c1c8e2;
+  letter-spacing: .03em;
+}
+.eg-protocol [aria-pressed=true] {
+  color: var(--gold);
+  background: linear-gradient(115deg,#524156,#38324c);
+  box-shadow: inset 0 0 0 1px #fbd69951;
+  font-weight: 600;
+}
+#eg-security { margin-top: 10px }
+.eg-pair {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+.eg-pair, #eg-tls, .eg-actions { margin-top: var(--eg-gap) }
+.eg-address { grid-template-columns: minmax(0, 2.15fr) minmax(105px,1fr) }
+.egress .field { color: #e6e7fa; font-size: 14px }
+.egress input {
+  line-height: 1.4;
+  min-height: 46px;
+  border-radius: 10px;
+  border-color: #bcc4fb33;
+  scroll-margin: 20px;
+}
+.egress input::placeholder { color: #9da6c6; opacity: 1; font-size: 14px }
+.egress input[aria-invalid] { border-color: var(--bad) }
+#eg-noauth {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 44px;
+  margin-top: 8px;
+  color: var(--gold);
+  font-size: 13px;
+}
+#eg-ack { min-height: 20px; width: 20px; height: 20px; margin: 0; accent-color: var(--gold) }
+.eg-actions { display: flex; gap: 12px }
+.eg-actions button { flex: 1; min-height: 46px; padding: 0 8px; font-size: 14px }
+.eg-actions .eg-remove { color: #ffb9bd; text-decoration: underline; text-underline-offset: 4px }
+#eg-result {
+  border-top: 1px solid var(--line);
+  padding-top: 12px;
+  margin-top: 14px;
+  color: var(--violet);
+  overflow-wrap: anywhere;
+  scroll-margin-block: 20px;
+}
+#eg-result:empty { display:none }
+.eg-list { margin: 0 }
+.eg-list div {
+  display: flex;
+  gap: 12px;
+  align-items: baseline;
+  justify-content: space-between;
+  border-bottom: 1px solid var(--line);
+  padding: 15px 0;
+}
+.eg-list dt { color: #bdc5e0; flex-shrink: 0 }
+.eg-list dd { margin: 0; text-align: right; overflow-wrap: anywhere }
+.eg-prompt { margin-top: var(--eg-gap); color: var(--bad) }
+.eg-prompt p, .eg-settings h2 + p { margin-top: 6px }
+.egress .eg-diagnostic {
+  background: radial-gradient(ellipse 85% 70% at 100% 0, #59456f88, transparent),
+    linear-gradient(160deg, #292e52ed, #1b203af5 75%);
+  border-color: #e1deff36;
+}
+.eg-diagnostic .section { min-height: 40px }
+.eg-diagnostic p { margin-top: 14px }
+.eg-counts { padding-block: 16px; border-bottom: 1px solid #e0ddff2b }
+.eg-counts h3 { font-weight: 500 }
+.eg-counts dl {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  margin: 12px 0;
+}
+.eg-counts dl > div { text-align: center; overflow-wrap: anywhere }
+.eg-counts dl > div + div { border-left: 1px solid #e0ddff2b }
+.eg-counts dt { font-size: 12px; color: #d8d8f1; letter-spacing: normal }
+.eg-counts dd { margin: 4px 0 0; font-size: 19px; color: var(--violet) }
+.eg-counts small { display: block; line-height: 1.6; color: #bdc5e0 }
+.eg-display {
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+  border-block: 1px solid #e0ddff2b;
+  padding: 21px 0 19px;
+}
+.eg-display > span, .eg-display small { color: #d8d8f1; font-size: 13px }
+.eg-display p { margin-top: 6px }
+.eg-display strong {
+  display: block;
+  font: 500 clamp(23px, 2.1vw, 29px)/1.3 -apple-system, BlinkMacSystemFont, Arial, sans-serif;
+  color: var(--gold);
+  margin: 7px 0 6px;
+  letter-spacing: .02em;
+  text-shadow: 0 1px 6px #151832;
+  overflow-wrap: anywhere;
+}
+.eg-stars {
+  position: absolute;
+  z-index: -1;
+  width: 144px;
+  height: auto;
+  right: -12px;
+  top: 50%;
+  transform: translateY(-50%);
+  color: #ffdeaf;
+  opacity: .65;
+  pointer-events: none;
+}
+@media (min-width: 751px) and (max-width: 1050px) {
+  .eg-stars { width: 95px; opacity: .32 }
+}
+@media (max-width: 750px) {
+  .egress { --eg-inset: 18px; --eg-gap: 14px }
+  .eg-layout { grid-template-columns: minmax(0,1fr) }
+  .egress .section { margin-bottom: 10px }
+  .egress .page p { max-width: 84% }
+  .eg-diagnostic .section { min-height: 32px }
+  .eg-display { padding-block: 14px }
+  .eg-display strong { font-size: 23px; margin-block: 4px }
+}
+@media (max-width: 500px) {
+  .egress .page h1 { font-size: clamp(23px, 6.8vw, 28px) }
+  .eg-auth { grid-template-columns: 1fr; gap: 12px }
+  .eg-address { gap: 10px; grid-template-columns: minmax(0, 1fr) 94px }
+  .eg-actions { gap: 9px }
+  .eg-stars { width: 120px; opacity: .44 }
+}
+@media (max-width: 380px) {
+  .egress { --eg-inset: 14px }
+  .eg-address { grid-template-columns: minmax(0, 1fr) 86px; gap: 8px }
+  .eg-address input { padding-inline: 7px }
+  .eg-stars { width: 98px; opacity: .32 }
+  .eg-actions button, .eg-protocol button { font-size: 13px }
+}
+
+/* 3.2 · The same route language is used for selection, binding and health. */
+.eg-picker { display: grid; grid-template-columns: minmax(0,1fr) auto; align-items:center;
+  gap:10px; margin: 4px 0 18px }
+.eg-picker select, .yd-route select, #launchRoute { min-width:0; max-width:100%; width:100%; text-overflow:ellipsis }
+.eg-picker button { padding: 0 14px; color: var(--gold); min-height:46px }
+.eg-route-name { margin-bottom:var(--eg-gap) }
+.eg-pin { margin-top:var(--eg-gap); color:var(--gold) !important }
+.eg-lock { margin-top:16px; padding-bottom:14px; border-bottom:1px solid var(--line); overflow-wrap:anywhere }
+.eg-lock-title { display:flex; flex-flow:row wrap; gap:6px; align-items:center; justify-content:space-between }
+.eg-lock-title b { font-size:15px }
+.eg-lock-title span { font-size:14px; font-variant-numeric:tabular-nums; color:var(--gold) }
+.eg-lock .eg-list { font-size:13px; padding-top:6px }
+.eg-lock .eg-list div { padding:5px 0; border:none; gap:6px }
+.eg-lock p.eg-detail { margin: 6px 0 0 }
+.yd-route { min-width:0; padding:16px; border-radius:16px; border:1px solid #f5dda332;
+  background:radial-gradient(ellipse 70% 80% at 90% 0%,#7b4e7933,transparent), linear-gradient(120deg,#313858a6,#202639cc); overflow-wrap:anywhere }
+.yd-route b { display:inline-flex; gap:6px; align-items:center; color:var(--gold) }
+.yd-route .field { margin:10px 0; display:grid; grid-template-columns:minmax(0,1fr) }
+.yd-route .inlineTools { display:flex; gap:15px; flex-wrap:wrap }
+.yd-route p,.yd-route small { display:block; font-size:13px; line-height:1.65; margin-top:7px }
+.yd-protocol { padding:10px 14px; border:1px solid #d8daff2d; background:#1c2443; border-radius:14px; min-width:0; overflow-wrap:anywhere }
+.yd-protocol summary { color:var(--gold); cursor:pointer; font-weight:600; padding:4px 0 }
+.yd-protocol strong { display:block; font-size:13px; margin:12px 0 5px }
+.yd-protocol p { font-size:13px; margin:8px 0 }
+.yd-protocol .urlBox { min-width:0; padding:6px 10px; gap:6px; background:#0d152a; border-radius:10px }
+.yd-protocol .urlBox code { font-size:13px; word-break:break-all }
+@media (max-width:400px) {
+  .eg-picker { gap:7px }
+  .eg-picker button { padding:0 9px; font-size:13px }
+  .yd-route,.yd-protocol { padding:10px }
+  .yd-protocol .urlBox { display:block }
+  .yd-protocol .urlBox code { display:block; padding-top:4px }
+  .yd-protocol .urlBox button { margin-top:6px; width:100%; min-height:38px }
+}

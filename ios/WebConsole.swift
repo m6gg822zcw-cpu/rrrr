@@ -1,0 +1,295 @@
+import SwiftUI
+import WebKit
+
+/// The existing console owns sign-in, sessions, key issuance and the remote keyboard.
+/// No web content can call the app's SSH client, Keychain, clipboard or command runner.
+@MainActor
+struct WebConsole: View {
+    let serverID: UUID
+    let origin: String
+    let destination: Int
+    let onClose: () -> Void
+
+    @State private var attempt = UUID()
+    @State private var failure: String?
+    @State private var isLoading = true
+    @State private var external: URL?
+    @Environment(\.openURL) private var openURL
+
+    private var route: ConsoleRoute? {
+        ConsoleRoute(id: serverID, origin: origin, tab: destination)
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 12) {
+                Button(action: onClose) {
+                    Label("首页", systemImage: "chevron.left")
+                        .font(.subheadline.weight(.medium))
+                        .frame(minHeight: 44)
+                }
+                Spacer(minLength: 0)
+                if let route {
+                    Label(route.authority, systemImage: "lock.fill")
+                        .font(.caption.monospaced())
+                        .lineLimit(1).truncationMode(.middle)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 0)
+                if isLoading && failure == nil && route != nil {
+                    ProgressView().controlSize(.small).frame(width: 44, height: 44)
+                } else if route != nil {
+                    Button(action: retry) {
+                        Image(systemName: "arrow.clockwise").frame(width: 44, height: 44)
+                    }.accessibilityLabel("重新载入控制台")
+                }
+            }
+            .padding(.leading, 14).padding(.trailing, 6)
+            Divider()
+            if let route {
+                if let failure {
+                    ContentUnavailableView {
+                        Label("未能打开控制台", systemImage: "exclamationmark.triangle")
+                    } description: {
+                        Text(failure)
+                    } actions: {
+                        Button("重新连接", action: retry).buttonStyle(.bordered)
+                    }
+                } else {
+                    ConsolePage(route: route, failure: $failure,
+                                loading: $isLoading, external: $external)
+                        .id(route).id(attempt)
+                        .privacySensitive()
+                }
+            } else {
+                ContentUnavailableView(
+                    "地址无效", systemImage: "lock.trianglebadge.exclamationmark",
+                    description: Text("请在服务器设置中填写 HTTPS 地址和端口。")
+                )
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .foregroundStyle(.white)
+        .tint(Color(red: 1, green: 0.87, blue: 0.65))
+        .background(Color(red: 0.06, green: 0.075, blue: 0.165).ignoresSafeArea())
+        .preferredColorScheme(.dark)
+        .onChange(of: route) { _, _ in retry() }
+        .alert("在系统浏览器中打开？", isPresented: Binding(
+            get: { external != nil },
+            set: { if !$0 { external = nil } }
+        ), presenting: external) { url in
+            Button("取消", role: .cancel) {}
+            Button("打开") { openURL(url) }
+        } message: { url in
+            Text(verbatim: url.absoluteString)
+        }
+    }
+
+    private func retry() {
+        external = nil
+        failure = nil
+        isLoading = true
+        attempt = UUID()
+    }
+
+    /// Called on profile removal, after dismissing all open consoles for this ID.
+    static func clear(id: UUID) async {
+        guard ConsoleRoute.valid(id) else { return }
+        do {
+            try await WKWebsiteDataStore.remove(forIdentifier: id)
+        } catch {
+            // WebKit can still be releasing a dismissed view. Clear the isolated
+            // store even when its container cannot yet be removed.
+            let store = WKWebsiteDataStore(forIdentifier: id)
+            await store.removeData(ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(),
+                                   modifiedSince: .distantPast)
+            try? await WKWebsiteDataStore.remove(forIdentifier: id)
+        }
+    }
+}
+
+private struct ConsoleRoute: Hashable {
+    let id: UUID
+    let tab: Int
+    let url: URL
+    let authority: String
+
+    static func valid(_ id: UUID) -> Bool {
+        !["00000000-0000-0000-0000-000000000000", "FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF"]
+            .contains(id.uuidString)
+    }
+
+    init?(id: UUID, origin: String, tab: Int) {
+        guard Self.valid(id), (0...9).contains(tab),
+              let base = URL(string: origin, encodingInvalidCharacters: false),
+              base.scheme?.lowercased() == "https", let host = base.host, !host.isEmpty,
+              base.user == nil, base.password == nil, base.query == nil, base.fragment == nil,
+              (1...65535).contains(base.port ?? 443),
+              base.path == "/" || base.path.isEmpty else { return nil }
+        self.id = id
+        self.tab = tab
+        self.url = base.appendingPathComponent("nebula", isDirectory: true)
+        self.authority = host + (base.port.map { ":\($0)" } ?? "")
+    }
+
+    func allows(_ candidate: URL?) -> Bool {
+        guard let candidate, candidate.scheme?.lowercased() == "https",
+              candidate.host?.lowercased() == url.host?.lowercased(),
+              (candidate.port ?? 443) == (url.port ?? 443),
+              candidate.user == nil, candidate.password == nil,
+              let path = URLComponents(url: candidate, resolvingAgainstBaseURL: false)?.percentEncodedPath
+        else { return false }
+        return ["/nebula/", "/nebula/index.html"].contains(path)
+    }
+}
+
+@MainActor
+private struct ConsolePage: UIViewRepresentable {
+    let route: ConsoleRoute
+    @Binding var failure: String?
+    @Binding var loading: Bool
+    @Binding var external: URL?
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    func makeUIView(context: Context) -> WKWebView {
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = WKWebsiteDataStore(forIdentifier: route.id)
+        config.preferences.javaScriptCanOpenWindowsAutomatically = false
+        let view = WKWebView(frame: .zero, configuration: config)
+        view.navigationDelegate = context.coordinator
+        view.uiDelegate = context.coordinator
+        view.isOpaque = false
+        view.backgroundColor = .clear
+        view.scrollView.backgroundColor = .clear
+        view.scrollView.keyboardDismissMode = .interactive
+        view.scrollView.contentInsetAdjustmentBehavior = .never
+        view.allowsLinkPreview = false
+        view.load(URLRequest(url: route.url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 35))
+        return view
+    }
+
+    func updateUIView(_ view: WKWebView, context: Context) {
+        // Preserve focused inputs and the live authorization WebSocket across SwiftUI updates.
+        context.coordinator.page = self
+    }
+
+    static func dismantleUIView(_ view: WKWebView, coordinator: Coordinator) {
+        coordinator.active = false
+        view.navigationDelegate = nil
+        view.uiDelegate = nil
+        view.stopLoading()
+        view.endEditing(true)
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
+        var page: ConsolePage
+        var active = true
+        private var routed = false
+
+        init(_ page: ConsolePage) { self.page = page }
+
+        private func fail(_ message: String) {
+            guard active, page.failure == nil else { return }
+            page.failure = message
+            page.loading = false
+        }
+
+        func webView(_ webView: WKWebView,
+                     decidePolicyFor action: WKNavigationAction) async -> WKNavigationActionPolicy {
+            guard active, let target = action.request.url else { return .cancel }
+            if action.targetFrame?.isMainFrame == true && page.route.allows(target) {
+                return .allow
+            }
+            if action.navigationType == .linkActivated, action.sourceFrame.isMainFrame,
+               page.route.allows(webView.url), target.scheme?.lowercased() == "https",
+               target.host?.isEmpty == false, target.user == nil, target.password == nil,
+               page.external == nil {
+                page.external = target
+            } else if action.targetFrame?.isMainFrame == true && page.loading {
+                fail("服务器返回了预期范围以外的地址，已停止跳转。请检查控制台地址。")
+            }
+            return .cancel
+        }
+
+        func webView(_ webView: WKWebView,
+                     decidePolicyFor response: WKNavigationResponse) async -> WKNavigationResponsePolicy {
+            guard active, response.isForMainFrame else { return .cancel }
+            guard page.route.allows(response.response.url),
+                  let http = response.response as? HTTPURLResponse else {
+                fail("控制台跳转到了未授权的地址。")
+                return .cancel
+            }
+            guard http.statusCode == 200, response.canShowMIMEType, http.mimeType == "text/html" else {
+                fail("服务器未返回控制台页面（HTTP \(http.statusCode)）。请检查部署状态。")
+                return .cancel
+            }
+            return .allow
+        }
+
+        func webView(_ webView: WKWebView, requestMediaCapturePermissionFor origin: WKSecurityOrigin,
+                     initiatedByFrame frame: WKFrameInfo, type: WKMediaCaptureType) async -> WKPermissionDecision {
+            // The remote viewer uses a canvas and WebSocket. No local camera or microphone is needed.
+            .deny
+        }
+
+        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            guard active, page.route.allows(webView.url) else { return }
+            page.loading = false
+            guard !routed else { return }
+            routed = true
+            // The document loads before the admin session check. Observe only the
+            // console's public gate marker. Disconnect before go() re-renders it.
+            let script = """
+            if (window !== window.top || location.origin !== new URL(entry).origin ||
+                !['/nebula/', '/nebula/index.html'].includes(location.pathname) ||
+                !Number.isInteger(targetTab) || targetTab < 0 || targetTab > 9 ||
+                typeof window.go !== 'function' || !document.body) return false;
+            let done = false;
+            const observer = new MutationObserver(routeIfReady);
+            function routeIfReady() {
+              if (done || location.origin !== new URL(entry).origin ||
+                  !document.querySelector('nav:not([hidden])') ||
+                  !/^[0-9]$/.test(document.body.dataset.page)) return;
+              done = true;
+              observer.disconnect();
+              window.go(targetTab);
+            }
+            observer.observe(document.body, {attributes: true, attributeFilter: ['data-page']});
+            routeIfReady();
+            return true;
+            """
+            webView.callAsyncJavaScript(script, arguments: ["entry": page.route.url.absoluteString,
+                                                          "targetTab": page.route.tab],
+                                        in: nil, in: .page) { [weak self] result in
+                guard let self, self.active else { return }
+                guard case .success(let value) = result, value as? Bool == true else {
+                    self.fail("页面加载不完整，请重新连接并检查网页版本。")
+                    return
+                }
+            }
+        }
+
+        func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!,
+                     withError error: Error) { handle(error) }
+
+        func webView(_ webView: WKWebView, didFail navigation: WKNavigation!,
+                     withError error: Error) { handle(error) }
+
+        func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+            fail("系统释放了网页进程，请重新连接。")
+        }
+
+        private func handle(_ error: Error) {
+            switch (error as? URLError)?.code {
+            case .cancelled: return
+            case .serverCertificateUntrusted, .serverCertificateHasUnknownRoot,
+                 .serverCertificateHasBadDate, .serverCertificateNotYetValid, .secureConnectionFailed:
+                fail("HTTPS 校验失败。请核对服务器地址、证书和设备时间。")
+            case .timedOut: fail("控制台连接超时，请检查网络和 HTTPS 端口。")
+            default: fail("暂时无法连接，请检查网络、服务状态和控制台地址。")
+            }
+        }
+    }
+}

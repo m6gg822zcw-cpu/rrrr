@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#10132a">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="云渡">
+<title>云渡 3.2.3 · Gemini 中转站</title>
+<link rel="manifest" href="app.webmanifest">
+<link rel="apple-touch-icon" href="icon.png">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="design.css">
+<link rel="stylesheet" href="viewer.css">
+<link rel="stylesheet" href="egress.css">
+</head>
+<body data-page="gate">
+<div class="scene" aria-hidden="true"><img src="moon.png" srcset="moon.webp" alt="" fetchpriority="high" width="1939" height="811"><div class="stardust"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div></div>
+<section id="dawn" hidden aria-label="云渡启动动画">
+  <div class="yd-night" aria-hidden="true"></div>
+  <div class="yd-aura" aria-hidden="true"></div>
+  <div class="yd-dust" aria-hidden="true"></div>
+  <div class="yd-top" aria-hidden="true"><i></i>星 海 渡 舟<i></i></div>
+  <div class="yd-title">
+    <div class="yd-name"><b>云</b><b>渡</b><span>星<br>海</span></div>
+    <div class="yd-letter" lang="en">YUNDU</div>
+  </div>
+  <svg class="yd-lake" viewBox="0 0 480 270" fill="none" aria-hidden="true">
+    <defs>
+      <linearGradient id="ydSea"><stop stop-color="#9d89cc" stop-opacity="0"/><stop offset=".33" stop-color="#e7cfff"/><stop offset=".52" stop-color="#ffdfa7"/><stop offset=".72" stop-color="#b7c6f5"/><stop offset="1" stop-color="#8759b9" stop-opacity="0"/></linearGradient>
+      <linearGradient id="ydGold" x1="0" y1="0" x2=".1" y2="1"><stop stop-color="#fff9dc"/><stop offset=".5" stop-color="#ffe7ba"/><stop offset="1" stop-color="#ffa975" stop-opacity=".44"/></linearGradient>
+      <radialGradient id="ydLight"><stop stop-color="#ffdfa0" stop-opacity=".98"/><stop offset=".25" stop-color="#ffaa63" stop-opacity=".45"/><stop offset="1" stop-color="#fd7d70" stop-opacity="0"/></radialGradient>
+      <path id="ydStar" d="M0-9Q1-1 7 0Q1 1 0 9Q-1 1-7 0Q-1-1 0-9" fill="#ffebbd"/>
+      <path id="ydRill" d="M12 189q43-12 112-2t117 2 106 2 124-4" stroke="url(#ydSea)"/>
+    </defs>
+    <g class="yd-moon">
+      <circle cx="240" cy="147" r="102" stroke="#ffe5bb" stroke-opacity=".42" stroke-width=".65" stroke-dasharray="378 400" transform="rotate(164 240 147)"/>
+      <circle cx="240" cy="147" r="96" stroke="#f0d4ff" opacity=".53" stroke-width="2.6" stroke-dasharray=".5 6.2 1 5 1 6.2" />
+      <g class="yd-track" stroke="#fce6bb" stroke-width=".8">
+        <circle cx="240" cy="147" r="89" opacity=".6" stroke-dasharray="38 12 2 8 123 18"/>
+        <circle cx="240" cy="147" r="111" opacity=".3" stroke-dasharray="22 234 44 55"/>
+        <circle cx="240" cy="58" r="5.5" fill="#221f45"/><circle cx="240" cy="58" r="2.2" fill="#ffe5ae"/>
+        <use href="#ydStar" x="329" y="147"/><use href="#ydStar" x="162" y="104"/>
+      </g>
+      <g class="yd-disc">
+        <circle cx="240" cy="139" r="79" fill="url(#ydLight)" opacity=".72"/>
+        <path d="M263 79A60 60 0 1 0 297 156A55 55 0 1 1 263 79" fill="url(#ydGold)"/>
+        <path d="M281 96q1.8 15 12 16-10.2 1-12 16-2-15-12-16 10-1 12-16" fill="#fff2cc"/>
+        <use href="#ydStar" x="267" y="126"/>
+      </g>
+    </g>
+    <g class="yd-clouds" stroke="url(#ydSea)" stroke-width=".8">
+      <path d="M6 157c47 13 66-29 109-15s35 14 95-2q65-27 140-2t122-14"/>
+      <path d="M30 150c66 6 58-24 110-5s98-31 180-10 98 28 139 0" opacity=".38"/>
+      <path d="M56 159q100-8 135-45t162-23q81 27-7 69t-208 12" opacity=".7"/>
+    </g>
+    <use href="#ydStar" x="91" y="149"/><use href="#ydStar" x="356" y="100"/>
+    <path d="M0 189q53-23 78-34 21 10 35 8l11 5 16-3 42 12 67-2 39 4 58-18 17 3 12-6 16 2 53-28 36 35v103H0" fill="#121533" opacity=".82"/>
+    <path d="M0 195l124-26 38 8 36 7 82-3 68-8 15-5 20 2 100-30v130H0" fill="#0e122b"/>
+    <use href="#ydRill" y="-6" opacity=".55"/><use href="#ydRill" opacity=".46"/>
+    <g class="yd-water" stroke="url(#ydSea)" stroke-linecap="round">
+      <path d="M119 197q74-6 112 0t101 1M165 203l121 2M189 211q56-5 102 1M213 218h52M227 224h24" stroke-width="1.6" stroke-dasharray="8 5 18 2 3 6 37 9"/>
+      <path d="M67 205q36-14 77 3t110 6 108-3 79-7" opacity=".56"/>
+    </g>
+    <g class="yd-boat">
+      <path d="M168 171Q224 191 303 170L289 184Q246 195 193 185Q181 181 168 171Z" stroke="#f4c38f" fill="#171a39"/>
+      <path d="M177 175q53 19 120 0" stroke="#f8d9a0"/>
+      <path d="M194 178l9-15h44l11 14" fill="#141834" stroke="#e9ad8c"/>
+      <path d="M201 166q24-1 45 0l5 11-51 1" fill="#d39179" opacity=".34"/>
+      <path d="M209 164v14m13-14v15m12-15v14m10-15v15m-46-16q24 2 53 0" stroke="#f6c999" stroke-width="1.7"/>
+      <path d="M190 163q13 0 23-13h26q10 11 20 12-40 8-69 1" fill="#252140" stroke="#ffc995" stroke-width="1.4"/>
+      <path d="M210 151q14 4 32 0m-41 12 17-10m31 10-16-10m34 26 24-44m-12 3q8 4 18-4m-17 4v10" stroke="#f3d3a4"/>
+      <circle cx="280" cy="152" r="27" fill="url(#ydLight)" class="yd-fire"/>
+      <path d="M280 150v11" stroke="#ffbd83"/>
+      <rect x="276.5" y="147" width="7" height="9" rx="3" fill="#fff2ad"/>
+    </g>
+  </svg>
+  <div class="yd-foot">
+    <div class="yd-progress" aria-hidden="true"><i></i><b></b></div>
+    <div role="status" id="yd-stage">正在打开云渡</div>
+  </div>
+  <button id="yd-skip" type="button" hidden>跳过</button>
+</section>
+<script src="boot.js"></script>
+<div class="shell">
+<header>
+  <div class="brand">
+    <svg viewBox="0 0 64 64" aria-hidden="true" fill="none">
+      <path d="M54 42A26 26 0 1 1 33 6 23 23 0 1 0 54 42" fill="currentColor"/>
+      <path d="M7 50Q23 60 46 45C65 32 67 20 45 24" stroke="currentColor" stroke-width="1.5"/>
+      <path d="M35 8C32 26 31 27 18 31 32 34 33 37 35 51 37 37 39 34 52 31 39 27 38 26 35 8Z" fill="currentColor"/>
+      <path d="M50 3Q50 11 58 12 50 13 50 21 49 13 42 12 49 11 50 3Z" fill="currentColor"/>
+    </svg>
+    <span>云渡<small>YUNDU</small></span>
+  </div>
+  <nav aria-label="控制台导航" hidden></nav>
+  <div class="tools"><div id="network" role="status"></div>
+    <button class="icon" data-do="tab5" id="bell" hidden aria-label="消息中心"></button>
+    <button class="icon" id="reload" aria-label="刷新数据"></button>
+  </div>
+</header>
+<div id="notice" role="status"></div>
+<main id="main"></main>
+<div id="updated"></div>
+</div>
+<dialog id="pop" aria-labelledby="title"><div id="panel"></div></dialog>
+<div id="toast" role="status"></div>
+<noscript>请开启 JavaScript 以查看控制台。</noscript>
+<script src="viewer.js?v=3.2.1"></script>
+<script src="egress.js?v=3.2.3"></script>
+<script src="app.js?v=3.2.3"></script>
+</body>
+</html>
