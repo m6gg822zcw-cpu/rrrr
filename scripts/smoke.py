@@ -31,6 +31,15 @@ async def main():
         deploy.install_binary()
         agent.BINARY=str(deploy.COD)
         print(deploy.run(agent.BINARY,"--version"),flush=True)
+        (path/"workspace").mkdir(mode=0o700)
+        workbench=agent.Workbench(path)
+        assert workbench.project("") == path/"workspace"
+        # Only this disposable, signed-out environment emits subprocess errors.
+        original=asyncio.create_subprocess_exec
+        async def debug(*a, **kwargs):
+            kwargs["stderr"]=None
+            return await original(*a, **kwargs)
+        asyncio.create_subprocess_exec=debug
         for mode in ["read","write"]:
             await sandbox(path,mode)
 
