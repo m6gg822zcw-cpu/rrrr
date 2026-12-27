@@ -1,0 +1,34 @@
+name: YunDu iOS
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+concurrency:
+  group: yundu-ios-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 45
+    env:
+      LC_ALL: en_US.UTF-8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Toolchain
+        run: |
+          xcodebuild -version
+          command -v xcodegen || brew install xcodegen
+      - name: Compile and inspect unsigned iPhone application
+        if: hashFiles('project.yml') != ''
+        run: bash scripts/build.sh
+      - uses: actions/upload-artifact@v4
+        if: hashFiles('out/*.ipa') != ''
+        with:
+          name: YunDu-4-unsigned
+          path: out/*
+          if-no-files-found: error
+          retention-days: 7
