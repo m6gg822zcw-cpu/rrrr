@@ -120,7 +120,9 @@ struct Console:View {
             try FileManager.default.createDirectory(at:path.deletingLastPathComponent(),withIntermediateDirectories:true)
             try mark("launching")
             try await SitePackage.checkImport()
-            try await ConsoleAccess.checkSession()
+            try mark("console-session")
+            do { try await ConsoleAccess.checkSession() }
+            catch { try mark("console-failed-" + String(error.localizedDescription.prefix(90)));return }
             var timer = GrantCountdown()
             let start = ContinuousClock.now
             timer.restart(at: start)

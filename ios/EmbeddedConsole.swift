@@ -14,7 +14,9 @@ struct EmbeddedConsole: View {
     let target: WebTarget
 
     var body: some View {
-        Group {
+        // Keep a single lifecycle owner across the authentication → page
+        // transition. Only leaving this container should retire the session.
+        ZStack {
             if let store, !hub.locked, hub.active == target.server, hub.ready {
                 WebConsole(serverID:target.server.id, origin:target.server.base, destination:target.tab,
                            store:store, expired:{ invalidate("管理会话已结束，请重新验证。") }) {
@@ -40,7 +42,10 @@ struct EmbeddedConsole: View {
         }
         .frame(maxWidth:.infinity,maxHeight:.infinity)
         .privacySensitive()
-        .task(id:request) { await authorize(request) }
+        .task(id:request) {
+            guard store == nil, reason == nil else { return }
+            await authorize(request)
+        }
         .onChange(of:access.expired) { _, expired in if expired { invalidate("临时会话已到期，请重新验证。") } }
         .onChange(of:hub.ready) { _, ready in
             if !ready && store != nil { invalidate("SSH 连接已断开，请重新连接后验证。") }
