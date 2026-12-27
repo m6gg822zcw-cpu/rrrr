@@ -9,7 +9,7 @@ with zipfile.ZipFile(ipa) as z:
     assert not any("_CodeSignature" in n or "embedded.mobileprovision" in n for n in names)
     p=plistlib.loads(z.read(prefix+"Info.plist"))
     assert p["CFBundleShortVersionString"]=="4.2.2" and p["CFBundleExecutable"]=="YunDu"
-    assert str(p["CFBundleVersion"])=="422" and p["MinimumOSVersion"]=="17.0"
+    assert str(p["CFBundleVersion"])=="423" and p["MinimumOSVersion"]=="17.0"
     assert p["DTPlatformName"]=="iphoneos" and set(p["UIDeviceFamily"])=={1,2}
     assert p["CFBundleIdentifier"]=="com.rfjiuguan.yundu.console"
     assert isinstance(p.get("NSFaceIDUsageDescription"), str) and p["NSFaceIDUsageDescription"].strip()

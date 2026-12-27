@@ -70,17 +70,19 @@ echo "Grant confirmation PID $pid"
 for attempt in $(seq 1 70); do
   result=$(cat "$marker" 2>/dev/null || true)
   if [[ "$result" == passed ]]; then break; fi
+  if [[ "$result" == *failed* ]]; then break; fi
   if (( attempt % 10 == 0 )); then echo "Grant confirmation progress: $result"; fi
   sleep 1
 done
 if [[ "$result" != passed ]]; then
   xcrun simctl io "$id" screenshot out/GrantFailure.png || true
+  cat "$data/Documents/biometry-negative" || true
   echo "Grant confirmation not complete: $result"
   exit 1
 fi
 sleep 2
 test "$(launch)" = "$pid"
-grep -E '^Protected Keychain check G0[34] -[0-9]+$' "$data/Documents/biometry-negative"
+grep -E '^Protected Keychain check G0[349] -[0-9]+$' "$data/Documents/biometry-negative"
 echo "Grant confirmation completed with the original process still running"
 xcrun simctl terminate "$id" "$bundle"
 

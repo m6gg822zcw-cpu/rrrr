@@ -7,7 +7,7 @@ import Security
 enum GrantStep: String {
     case button = "G01", context = "G02", create = "G03", prompt = "G04"
     case returned = "G05", save = "G06", submit = "G07", receipt = "G08"
-    case test = "T01"
+    case test = "T01", checkProtection = "G09"
 
     var title: String {
         switch self {
@@ -19,6 +19,7 @@ enum GrantStep: String {
         case .save: return "写入本机授权"
         case .submit: return "等待服务器授权回执"
         case .receipt: return "更新授权状态"
+        case .checkProtection: return "检查本机验证保护"
         case .test: return "启动本机验证测试"
         }
     }
@@ -66,6 +67,8 @@ enum GrantStep: String {
     private static func check(_ status: OSStatus) throws {
         switch status {
         case errSecSuccess: return
+        case Self.unprotected:
+            throw Notice("系统未要求生物识别即可读取验证项，已停止授权。请在启用面容 ID 或触控 ID 的真机上重试。")
         case errSecUserCanceled, errSecAuthFailed:
             throw Notice("已取消或未通过身份验证。请检查面容 ID 或触控 ID 设置后重试。")
         case errSecInteractionNotAllowed:
@@ -90,6 +93,8 @@ enum GrantStep: String {
         }
     }
 
+    nonisolated private static let unprotected: OSStatus = -70422
+
     nonisolated private static func performRead(_ context: LAContext) -> OSStatus {
         GrantStep.create.mark()
         guard let acl = SecAccessControlCreateWithFlags(nil, kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly,
@@ -113,6 +118,18 @@ enum GrantStep: String {
         var read = identity
         read[kSecMatchLimit as String] = kSecMatchLimitOne
         read[kSecReturnData as String] = true
+        // The item must not be readable without an interactive challenge.
+        // Use a separate context and never send its result to the server.
+        GrantStep.checkProtection.mark()
+        let probe = LAContext()
+        probe.interactionNotAllowed = true
+        var silent = read
+        silent[kSecUseAuthenticationContext as String] = probe
+        var ignored: CFTypeRef?
+        let initial = SecItemCopyMatching(silent as CFDictionary, &ignored)
+        probe.invalidate()
+        guard initial != errSecSuccess else { return unprotected }
+        guard initial == errSecInteractionNotAllowed || initial == errSecAuthFailed else { return initial }
         read[kSecUseAuthenticationContext as String] = context
         var value: CFTypeRef?
         GrantStep.prompt.mark()
@@ -136,7 +153,7 @@ enum GrantStep: String {
         let path = URL.documentsDirectory.appendingPathComponent("biometry-negative")
         let row = "Protected Keychain check " + (stage?.rawValue ?? "unknown") + " " + String(result)
         try? Data(row.utf8).write(to: path, options: .atomic)
-        if result == errSecSuccess || (stage != .create && stage != .prompt) { return false }
+        if result == errSecSuccess || (stage != .create && stage != .checkProtection && stage != .prompt) { return false }
         do { try check(result); return false } catch { return true }
     }
     #endif
