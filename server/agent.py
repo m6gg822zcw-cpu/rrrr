@@ -190,9 +190,15 @@ def instructions(root, req):
 
 def filesystem(root, home, mode):
     # Keep Codex credentials, bridge database and socket outside readable roots.
-    return {":minimal": "read", str(root): "read" if mode == "read" else "write",
-            str(home / ".codex"): "deny", str(home / ".workbench"): "deny",
-            str(home / "agent.sock"): "deny", str(root / ".codex"): "deny"}
+    # Linux launches its helper through a transient argv0 alias in CODEX_HOME.
+    # A deny on the parent also masks this alias. Only mount its helper directory.
+    rules = {":minimal": "read", str(root): "read" if mode == "read" else "write",
+             str(home / ".workbench"): "deny", str(home / "agent.sock"): "deny",
+             str(root / ".codex"): "deny", BINARY: "read",
+             str(home / ".codex/tmp/arg0-linux"): "read"}
+    for item in ("auth.json", "config.toml", "sessions", "archived_sessions", "history.jsonl"):
+        rules[str(home / ".codex" / item)] = "deny"
+    return rules
 
 
 def profile(root, home, mode):

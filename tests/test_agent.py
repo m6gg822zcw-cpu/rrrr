@@ -88,7 +88,8 @@ class InboxTests(unittest.TestCase):
             self.assertIn('permissions.yundu.network.enabled=false',command)
             settings = " ".join(command)
             self.assertIn('workspace"="read"' if mode=="read" else 'workspace"="write"',settings)
-            for name in ['.codex','.workbench','agent.sock']:
+            self.assertIn('arg0-linux"="read"',settings)
+            for name in ['.codex', '.workbench', 'agent.sock', 'auth.json', 'sessions', 'config.toml']:
                 self.assertIn(name+'"="deny"',settings)
             effective = {"filesystem":agent.filesystem(self.root/"workspace",self.root,mode),
                          "network":{"enabled":False}}
