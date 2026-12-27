@@ -4,34 +4,7 @@ import UserNotifications
 @MainActor final class Alerts: NSObject, UIApplicationDelegate, UNUserNotificationCenterDelegate {
     func application(_ application:UIApplication,didFinishLaunchingWithOptions options:[UIApplication.LaunchOptionsKey:Any]? = nil) -> Bool {
         UNUserNotificationCenter.current().delegate=self
-        let bus=NotificationCenter.default
-        bus.addObserver(self,selector:#selector(cover(_:)),name:UIScene.willDeactivateNotification,object:nil)
-        bus.addObserver(self,selector:#selector(uncover(_:)),name:UIScene.didActivateNotification,object:nil)
         return true
-    }
-    // Mask the app's existing content without opening another window over
-    // authentication, or changing the key scene during willDeactivate.
-    private var veils: [UIView] = []
-    @objc private func cover(_ n:Notification) {
-        guard let scene = n.object as? UIWindowScene, veils.isEmpty else { return }
-        for window in scene.windows where !window.isHidden && window.windowLevel == .normal &&
-            window.rootViewController != nil {
-            let shield = UIView(frame: window.bounds)
-            shield.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-            shield.backgroundColor = UIColor(red: 0.045, green: 0.055, blue: 0.12, alpha: 1)
-            shield.isUserInteractionEnabled = false
-            shield.accessibilityElementsHidden = true
-            window.addSubview(shield)
-            veils.append(shield)
-        }
-    }
-    @objc private func uncover(_ n:Notification) {
-        guard let scene = n.object as? UIWindowScene else { return }
-        veils.removeAll { view in
-            guard view.window == nil || view.window?.windowScene === scene else { return false }
-            view.removeFromSuperview()
-            return true
-        }
     }
     nonisolated func userNotificationCenter(_ center:UNUserNotificationCenter,willPresent notification:UNNotification) async -> UNNotificationPresentationOptions { [.banner,.sound] }
 }
@@ -84,9 +57,9 @@ struct Console:View {
             if intro { Intro().transition(.opacity) }
             if covered { Color.ink.ignoresSafeArea() }
         }
-        .sheet(isPresented:$hub.showList) { ServerList() }
-        .sheet(isPresented:$hub.showEditor) { ServerEditor(initial:hub.editor).id(hub.editor?.id) }
-        .sheet(isPresented:$hub.showDeploy) { DeployPage() }
+        .sheet(isPresented:$hub.showList) { ServerList().overlay { if covered { Color.ink.ignoresSafeArea() } } }
+        .sheet(isPresented:$hub.showEditor) { ServerEditor(initial:hub.editor).id(hub.editor?.id).overlay { if covered { Color.ink.ignoresSafeArea() } } }
+        .sheet(isPresented:$hub.showDeploy) { DeployPage().overlay { if covered { Color.ink.ignoresSafeArea() } } }
         .fullScreenCover(item:$hub.web) { dest in
             WebConsole(serverID:dest.server.id,origin:dest.server.base,destination:dest.tab) { hub.web=nil }
                 .overlay { if covered || hub.locked { Color.ink.ignoresSafeArea() } }
@@ -391,9 +364,10 @@ struct More:View {
                     Text("客户端 Base URL").foregroundStyle(Color.dusk).font(.caption)
                     Text(s.base+"/v1").font(.footnote.monospaced()).textSelection(.enabled)
                 }
+                DeviceCheck(identity: hub.grantIdentity)
                 Kicker("运行环境")
                 Text("建议使用 Ubuntu 22.04、24.04 或 Debian 12，需 systemd、Python 3.10 及以上、SSH、SFTP 和管理员权限。新站需提前在云防火墙放行 TCP 80 与 HTTPS 端口，默认 8443。请保留 SSH 登录端口。").font(.footnote).foregroundStyle(Color.dusk).lineSpacing(4)
-                Text("云渡 4.2.1   ·   内置网关 3.2.4").font(.caption).foregroundStyle(Color.cream)
+                Text("云渡 4.2.2 (422)   ·   内置网关 3.2.4").font(.caption).foregroundStyle(Color.cream)
             }.frame(maxWidth:740).padding(22)
         }
     }

@@ -223,6 +223,7 @@ struct WebTarget: Identifiable {
     }
     private var generation=UUID()
     private var polling: UUID?
+    let grantIdentity = GrantIdentity()
     private var unlockContext: LAContext?
     private var suspended=false
     private var forceNext=false
@@ -250,6 +251,7 @@ struct WebTarget: Identifiable {
     }
     func enterBackground() {
         suspended=true
+        grantIdentity.cancel()
         unlockContext?.invalidate()
         unlockContext=nil; unlocking=false
         polling=nil

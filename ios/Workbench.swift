@@ -1,5 +1,4 @@
 import SwiftUI
-import LocalAuthentication
 import UserNotifications
 import UniformTypeIdentifiers
 
@@ -209,7 +208,9 @@ struct Workbench: View {
     @State private var loadedDefaults = false
     @State private var refreshHistory = false
     @State private var rememberSelection = true
-    @State private var biometric: LAContext?
+    #if targetEnvironment(simulator) && YUNDU_NAVIGATION_TEST
+    @State private var grantCheckPassed = false
+    #endif
     @State private var historyFilter = false
     @State private var promptFilter = ""
     @State private var drained = false
@@ -257,6 +258,11 @@ struct Workbench: View {
         .tint(Color.cream)
         .privacySensitive()
         #if targetEnvironment(simulator) && YUNDU_NAVIGATION_TEST
+        .overlay {
+            if grantCheckPassed && GrantFixture.manual {
+                Text("授权验证通过").accessibilityIdentifier("workbench.grant.passed")
+            }
+        }
         .task {
             if GrantFixture.enabled && hub.active == GrantFixture.host {
                 await checkGrantFlow()
@@ -313,8 +319,7 @@ struct Workbench: View {
     }
 
     private func clearPanels() {
-        biometric?.invalidate()
-        biometric = nil
+        if busy { hub.grantIdentity.cancel() }
         composing = false
         key = ""
         panel = nil
@@ -705,19 +710,9 @@ struct Workbench: View {
 
     @ViewBuilder private func panelContent(_ item: StudioPanel) -> some View {
         if item == .settings, let pending = review {
-            if pending.verifying {
-                VStack(spacing: 18) {
-                    ProgressView().controlSize(.large)
-                    Text("正在验证长期授权…").font(.headline).foregroundStyle(Color.cream)
-                    Text(pending.server.host).font(.footnote.monospaced()).foregroundStyle(Color.dusk)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .onAppear { confirmLong(pending) }
-            } else {
-                GrantRiskPage(review: pending, busy: busy, confirm: { beginVerification(pending) },
-                              cancel: { if !busy { review = nil } })
-                    .id(pending.id)
-            }
+            GrantRiskPage(review: pending, busy: busy, confirm: { confirmLong(pending) },
+                          cancel: { if !busy { review = nil } })
+                .id(pending.id)
         } else {
             VStack(spacing: 0) {
                 if !errorText.isEmpty { warning }
@@ -993,65 +988,47 @@ struct Workbench: View {
 
     /// Use the same foreground and lifetime checks for timed and long grants.
     private func verifyIdentity(_ reason: String, link: Channel, epoch: Int) async throws {
-        guard DeviceIdentity.hasUsage else { throw StudioError(DeviceIdentity.missingUsage) }
-        guard biometric == nil, allowed, scene == .active, hub.channel === link, epoch == revision else {
-            throw CancellationError()
-        }
-        let context = LAContext()
-        context.localizedFallbackTitle = ""
-        biometric = context
-        defer {
-            if biometric === context {
-                biometric = nil
-                context.invalidate()
+        guard hub.grantIdentity.idle, allowed, scene == .active,
+              hub.channel === link, epoch == revision else { throw CancellationError() }
+        let outcome: Result<Void, Error>
+        do {
+            #if targetEnvironment(simulator) && YUNDU_NAVIGATION_TEST
+            if GrantFixture.enabled && hub.active == GrantFixture.host && link.server == GrantFixture.host {
+                guard await GrantFixture.shared.simulateVerification() else { throw StudioError("已取消验证。") }
+            } else {
+                try await hub.grantIdentity.verify(reason)
             }
-        }
-        var why: NSError?
-        let available = context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &why)
-        let passed: Bool
-        #if targetEnvironment(simulator) && YUNDU_NAVIGATION_TEST
-        if GrantFixture.enabled && hub.active == GrantFixture.host && link.server == GrantFixture.host {
-            passed = await GrantFixture.shared.simulateVerification()
-        } else {
-            guard available else { throw StudioError(DeviceIdentity.availabilityMessage(why)) }
-            passed = await DeviceIdentity.evaluate(context, reason: reason, policy: .deviceOwnerAuthenticationWithBiometrics)
-        }
-        #else
-        guard available else { throw StudioError(DeviceIdentity.availabilityMessage(why)) }
-        passed = await DeviceIdentity.evaluate(context, reason: reason, policy: .deviceOwnerAuthenticationWithBiometrics)
-        #endif
-        // The result, including a cancellation, can precede didBecomeActive.
-        // Never swap the settings content or send a command during this handoff.
+            #else
+            try await hub.grantIdentity.verify(reason)
+            #endif
+            outcome = .success(())
+        } catch { outcome = .failure(error) }
+        // The system result can precede scene activation, even on cancel.
         for _ in 0..<60 {
-            guard biometric === context, revision == epoch, hub.channel === link else { throw CancellationError() }
+            guard revision == epoch, hub.channel === link else { throw CancellationError() }
             if scene == .active && allowed { break }
             try await Task.sleep(for: .milliseconds(80))
         }
-        guard biometric === context, revision == epoch, hub.channel === link, scene == .active, allowed else {
+        guard revision == epoch, hub.channel === link, scene == .active, allowed else {
             throw StudioError("验证中断，未提交授权或指令。请回到前台重试。")
         }
-        guard passed else { throw StudioError("已取消或未通过身份验证，未提交授权或指令。") }
+        try outcome.get()
     }
 
-    private func beginVerification(_ pending: GrantReview) {
-        guard !busy, review?.id == pending.id, review?.verifying == false, allowed,
+    private func confirmLong(_ pending: GrantReview) -> Bool {
+        guard !busy, review?.id == pending.id, scene == .active, allowed, hub.channel != nil,
               panel == .settings, requestFull, remoteGrant.isEmpty, account?.supportsLong == true,
-              pending.server == hub.active, pending.selection == selected else { return }
-        var next = pending
-        next.verifying = true
-        review = next
-    }
-
-    private func confirmLong(_ pending: GrantReview) {
-        guard !busy, review?.id == pending.id, pending.verifying else { return }
-        guard allowed, panel == .settings, requestFull, remoteGrant.isEmpty, account?.supportsLong == true,
-              pending.server == hub.active, pending.selection == selected else { review = nil; return }
+              pending.server == hub.active, pending.selection == selected, hub.grantIdentity.idle else {
+            return false
+        }
+        GrantStep.button.mark()
         perform { link in
             let epoch = revision
-            defer { if review?.id == pending.id { review = nil } }
-            // The countdown view has left the hierarchy. Wait a frame before
-            // asking iOS to display its own prompt, with no modal transition.
-            try await Task.sleep(for: .milliseconds(100))
+            defer {
+                if review?.id == pending.id { review = nil }
+                GrantStep.clear()
+            }
+            await Task.yield()
             guard epoch == revision, review?.id == pending.id, selected == pending.selection,
                   hub.active == pending.server, panel == .settings, requestFull else {
                 throw CancellationError()
@@ -1063,6 +1040,7 @@ struct Workbench: View {
                   hub.active == pending.server, hub.channel === link, remoteGrant.isEmpty else {
                 throw CancellationError()
             }
+            GrantStep.save.mark()
             let token = try GrantToken.create()
             let id = GrantToken.identifier(token)
             // Save before sending, so a lost response can be reconciled on refresh.
@@ -1072,8 +1050,10 @@ struct Workbench: View {
                 throw CancellationError()
             }
             statusRevision &+= 1
+            GrantStep.submit.mark()
             let result: GrantReceipt = try await ask(link, ["op":"grant_confirm","nonce":pending.nonce,
                                                             "biometric":true,"token":token])
+            GrantStep.receipt.mark()
             guard result.persistentId == id else { throw StudioError("授权回执与本机不符，请刷新状态。") }
             guard allowed, hub.active == pending.server, epoch == revision,
                   review?.id == pending.id, selected == pending.selection else { throw CancellationError() }
@@ -1081,6 +1061,7 @@ struct Workbench: View {
             account?.persistentId = id
             minutes = 0
         }
+        return true
     }
 
 
@@ -1381,6 +1362,7 @@ struct Workbench: View {
         let epoch = revision
         let reason = steering ? "向 \(server.host) 的完全访问任务追加本次指令" :
             "授权 \(server.host) 上的 Codex 完全访问 \(task.minutes ?? 5) 分钟"
+        defer { GrantStep.clear() }
         try await verifyIdentity(reason, link: link, epoch: epoch)
         guard allowed, hub.active?.id == server.id, hub.channel === link,
               epoch == revision, account?.supportsFull == true, selected == task.id,
@@ -1602,7 +1584,7 @@ private extension Workbench {
         let server = GrantFixture.host
         func waitFor(_ stage: String, _ check: @MainActor () -> Bool) async throws {
             GrantFixture.mark(stage)
-            for _ in 0..<120 {
+            for _ in 0..<300 {
                 if check() { return }
                 try await Task.sleep(for: .milliseconds(100))
             }
@@ -1611,6 +1593,9 @@ private extension Workbench {
         do {
             guard DeviceIdentity.hasUsage, !DeviceIdentity.validUsage(nil),
                   !DeviceIdentity.validUsage("   ") else { GrantFixture.mark("usage-failed"); return }
+            guard await GrantIdentity.negativeCheck(), GrantStep.previous() == nil else {
+                GrantFixture.mark("protected-item-negative-failed"); return
+            }
             try await waitFor("waiting-for-account") { allowed && account?.supportsLong == true && !busy }
             panel = .settings
             mode = "full"
@@ -1619,7 +1604,7 @@ private extension Workbench {
                 prepareLong()
                 try await waitFor("prepare-\(attempt)") { review != nil }
                 try await waitFor("confirm-\(attempt)") { review == nil && !busy }
-                guard panel == .settings, biometric == nil, await GrantFixture.shared.correct(attempt) else {
+                guard panel == .settings, hub.grantIdentity.idle, await GrantFixture.shared.correct(attempt) else {
                     GrantFixture.mark("invalid-callback-\(attempt)"); return
                 }
                 if attempt == 1 {
@@ -1646,6 +1631,7 @@ private extension Workbench {
                   !ownsGrant, minutes == 5, mode == "read" else { GrantFixture.mark("revoke-failed"); return }
             panel = nil
             try await Task.sleep(for: .milliseconds(600))
+            grantCheckPassed = true
             GrantFixture.mark("passed")
         } catch {
             GrantFixture.mark("failed-" + error.localizedDescription)

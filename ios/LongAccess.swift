@@ -73,7 +73,6 @@ struct GrantReview: Identifiable {
     let nonce: String
     let server: Server
     let selection: String?
-    var verifying = false
 }
 
 // Use elapsed foreground time, never the user-adjustable date. Losing the
@@ -94,7 +93,7 @@ struct GrantRiskPage: View {
     @Environment(\.scenePhase) private var scene
     let review: GrantReview
     let busy: Bool
-    let confirm: () -> Void
+    let confirm: () -> Bool
     let cancel: () -> Void
     @State private var timer = GrantCountdown()
     @State private var remaining = 5
@@ -103,8 +102,8 @@ struct GrantRiskPage: View {
 
     private func submit() {
         guard !submitted, scene == .active, !busy, remaining == 0, timer.remaining() == 0 else { return }
+        guard confirm() else { return }
         submitted = true
-        confirm()
     }
 
     var body: some View {
@@ -128,8 +127,8 @@ struct GrantRiskPage: View {
             VStack(spacing: 12) {
                 Button(action: submit) {
                     HStack {
-                        if busy { ProgressView().tint(Color.ink) }
-                        Text(busy ? "正在验证授权…" : remaining > 0 ? "请阅读风险 · \(remaining) 秒" : "确认风险并验证身份")
+                        if busy { Image(systemName: "faceid") }
+                        Text(busy ? "正在验证长期授权…" : remaining > 0 ? "请阅读风险 · \(remaining) 秒" : "确认风险并验证身份")
                             .font(.headline.monospacedDigit())
                     }.frame(maxWidth: .infinity, minHeight: 50)
                     .background(Color.cream, in: RoundedRectangle(cornerRadius: 15))
@@ -145,12 +144,12 @@ struct GrantRiskPage: View {
         }
         .background(Color.ink.ignoresSafeArea())
         .onChange(of: scene) { _, next in
-            guard next != .active else { return }
+            guard next != .active, !submitted else { return }
             timer.restart(at: nil)
             remaining = 5
         }
         .task(id: scene) {
-            guard scene == .active else { return }
+            guard scene == .active, !submitted else { return }
             timer.restart(at: .now)
             remaining = 5
             #if targetEnvironment(simulator) && YUNDU_NAVIGATION_TEST
@@ -165,7 +164,7 @@ struct GrantRiskPage: View {
                 remaining = timer.remaining()
             }
             #if targetEnvironment(simulator) && YUNDU_NAVIGATION_TEST
-            if GrantFixture.enabled && review.server == GrantFixture.host && !Task.isCancelled {
+            if GrantFixture.enabled && !GrantFixture.manual && review.server == GrantFixture.host && !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(200))
                 if !Task.isCancelled { submit(); submit() }
             }

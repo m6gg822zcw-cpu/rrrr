@@ -4,6 +4,7 @@ import Foundation
 /// Offline transport for the simulator only. It has no network connections,
 /// does not accept saved hosts, and holds no production credentials.
 actor GrantFixture {
+    static let manual = ProcessInfo.processInfo.environment["YUNDU_MANUAL_TAP"] == "1"
     static let enabled = ProcessInfo.processInfo.environment["YUNDU_GRANT_CHECK"] == "1"
     static let host = Server(name: "离线验收", host: "grant-check.invalid", pin: "fixture")
     static let shared = GrantFixture()
