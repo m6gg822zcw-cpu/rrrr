@@ -84,8 +84,8 @@ struct Console:View {
             if !reduce { try? await Task.sleep(for:.milliseconds(860)) }
             withAnimation(.easeOut(duration:0.25)) { intro=false }
             if hub.locked { await hub.unlock() }
-            #if DEBUG && targetEnvironment(simulator)
-            if ProcessInfo.processInfo.arguments.contains("--check-empty-navigation"), hub.servers.isEmpty {
+            #if targetEnvironment(simulator) && YUNDU_NAVIGATION_TEST
+            if ProcessInfo.processInfo.environment["YUNDU_RUN_NAVIGATION_CHECK"] == "1" && hub.servers.isEmpty {
                 await checkEmptyNavigation()
             }
             #endif
@@ -117,25 +117,39 @@ struct Console:View {
             }
         }
     }
-    #if DEBUG && targetEnvironment(simulator)
+    #if targetEnvironment(simulator) && YUNDU_NAVIGATION_TEST
     @MainActor private func checkEmptyNavigation() async {
-        guard !hub.locked, hub.servers.isEmpty, let dir=FileManager.default.urls(for:.cachesDirectory,in:.userDomainMask).first else { return }
+        guard !hub.locked, hub.servers.isEmpty else { return }
+        let path=URL(fileURLWithPath:NSHomeDirectory()).appendingPathComponent("Documents/navigation-check")
+        func mark(_ text:String) throws {
+            try Data(text.utf8).write(to:path,options:.atomic)
+        }
         do {
-            for _ in 0..<5 {
+            try FileManager.default.createDirectory(at:path.deletingLastPathComponent(),withIntermediateDirectories:true)
+            try mark("launching")
+            for _ in 0..<120 {
+                if UIApplication.shared.applicationState == .active { break }
+                try await Task.sleep(for:.milliseconds(250))
+            }
+            guard UIApplication.shared.applicationState == .active else { try mark("not-active"); return }
+            for cycle in 0..<5 {
                 for screen in [2,4,0] {
                     hub.tab=screen
-                    try await Task.sleep(for:.milliseconds(210))
-                    guard hub.tab==screen, phase == .active else { return }
+                    try await Task.sleep(for:.milliseconds(425))
+                    guard hub.tab==screen && UIApplication.shared.applicationState == .active else {
+                        try mark("tab-interrupted"); return
+                    }
                 }
+                try mark("cycle-" + String(cycle+1))
             }
             hub.edit()
-            try await Task.sleep(for:.seconds(1))
-            guard hub.showEditor else { return }
+            try await Task.sleep(for:.seconds(2))
+            guard hub.showEditor else { try mark("editor-not-present"); return }
             hub.showEditor=false
             try await Task.sleep(for:.seconds(1))
-            guard !hub.showEditor, hub.tab==0, hub.servers.isEmpty else { return }
-            try Data("passed".utf8).write(to:dir.appendingPathComponent("navigation-check"),options:.atomic)
-        } catch { return }
+            guard !hub.showEditor, hub.tab==0, hub.servers.isEmpty else { try mark("dismiss-failed"); return }
+            try mark("passed")
+        } catch { try? mark("interrupted") }
     }
     #endif
 }

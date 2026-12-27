@@ -8,11 +8,16 @@ import json,sys
 d=json.load(sys.stdin)["devices"]
 print(next(v["udid"] for k in sorted(d,reverse=True) if "iOS" in k
            for v in d[k] if v["name"].startswith("iPhone") and "Max" not in v["name"]))')
-xcrun simctl boot "$id" || xcrun simctl bootstatus "$id" -b
-xcodebuild -project YunDu.xcodeproj -scheme YunDu -configuration Debug -destination "platform=iOS Simulator,id=$id" -derivedDataPath "$PWD/.build/Sim" COMPILER_INDEX_STORE_ENABLE=NO ONLY_ACTIVE_ARCH=YES build >.build/sim.log 2>&1 || {
+xcodebuild -project YunDu.xcodeproj -scheme YunDu -configuration Debug -destination "platform=iOS Simulator,id=$id" -derivedDataPath "$PWD/.build/Sim" COMPILER_INDEX_STORE_ENABLE=NO ONLY_ACTIVE_ARCH=YES 'SWIFT_ACTIVE_COMPILATION_CONDITIONS=$(inherited) YUNDU_NAVIGATION_TEST' build >.build/sim.log 2>&1 || {
   grep 'error:' .build/sim.log | cut -c1-350 | tail -45
   exit 1
 }
+app=.build/Sim/Build/Products/Debug-iphonesimulator/YunDu.app
+python3 - "$app" <<'CHECK'
+from pathlib import Path
+import sys
+assert any(b"YUNDU_RUN_NAVIGATION_CHECK" in p.read_bytes() for p in Path(sys.argv[1]).glob("YunDu*") if p.is_file())
+CHECK
 xcrun simctl bootstatus "$id" -b
 xcrun simctl install "$id" .build/Sim/Build/Products/Debug-iphonesimulator/YunDu.app
 bundle=com.rfjiuguan.yundu.console
@@ -31,13 +36,21 @@ mkdir -p out
 xcrun simctl io "$id" screenshot out/YunDu-4.1-iPhone.png
 xcrun simctl terminate "$id" com.rfjiuguan.yundu.console
 data=$(xcrun simctl get_app_container "$id" "$bundle" data)
-marker="$data/Library/Caches/navigation-check"
+marker="$data/Documents/navigation-check"
 rm -f "$marker"
-xcrun simctl launch "$id" "$bundle" --check-empty-navigation
-for attempt in $(seq 1 40); do
-  if [[ -f "$marker" ]]; then break; fi
+pid=$(SIMCTL_CHILD_YUNDU_RUN_NAVIGATION_CHECK=1 xcrun simctl launch "$id" "$bundle" | awk '{print $NF}')
+echo "Navigation PID $pid"
+for attempt in $(seq 1 85); do
+  result=$(cat "$marker" 2>/dev/null || true)
+  if [[ "$result" == passed ]]; then break; fi
+  if (( attempt % 10 == 0 )); then echo "Navigation progress: $result"; fi
   sleep 1
 done
-grep -qx passed "$marker"
+if [[ "$result" != passed ]]; then
+  xcrun simctl io "$id" screenshot out/NavigationFailure.png || true
+  echo "Navigation not complete: $result"
+  exit 1
+fi
+test "$(launch)" = "$pid"
 echo '15 tab changes plus server editor open and close passed'
 xcrun simctl terminate "$id" "$bundle"

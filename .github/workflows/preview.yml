@@ -20,6 +20,7 @@ jobs:
       - run: command -v xcodegen || brew install xcodegen
       - run: bash scripts/simulator.sh
       - uses: actions/upload-artifact@v6
+        if: always() && hashFiles('out/*.png') != ''
         with:
           name: iPhone-preview
           path: out/*.png
