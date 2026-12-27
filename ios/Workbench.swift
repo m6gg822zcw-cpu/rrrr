@@ -742,38 +742,55 @@ struct Workbench: View {
         }
     }
 
-    private func sheet(_ item: StudioPanel) -> some View {
-        NavigationStack {
-            panelContent(item)
-            .background(Color.ink.ignoresSafeArea())
-            .navigationTitle(review == nil ? panelTitle(item) : "风险确认")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
+    // These panels do not push destinations. Keep one SwiftUI header alive
+    // throughout the system prompt and avoid changing any UIKit bar items.
+    private func panelHeader(_ item: StudioPanel) -> some View {
+        Text(review == nil ? panelTitle(item) : "风险确认")
+            .font(.headline).multilineTextAlignment(.center)
+            .accessibilityAddTraits(.isHeader)
+            .accessibilityIdentifier("workbench.panel.title")
+            .padding(.horizontal, review == nil ? 78 : 16)
+            .frame(maxWidth: .infinity, minHeight: 50)
+            .overlay(alignment: .trailing) {
                 if review == nil {
-                    ToolbarItem(placement: .confirmationAction) {
-                        Button("完成") {
-                            if item == .settings {
-                                guard validateSelection() else { return }
-                                if rememberSelection { saveDefaults() }
-                            }
-                            panel = nil
-                        }.disabled(busy && item == .settings)
+                    Button {
+                        guard review == nil, !(busy && item == .settings) else { return }
+                        if item == .settings {
+                            guard validateSelection() else { return }
+                            if rememberSelection { saveDefaults() }
+                        }
+                        panel = nil
+                    } label: {
+                        Text("完成").font(.headline).lineLimit(1).minimumScaleFactor(0.65)
+                            .frame(width: 62, height: 46)
+                            .contentShape(Rectangle())
                     }
+                    .padding(.trailing, 8)
+                    .disabled(busy && item == .settings)
                 }
             }
+            .padding(.top, 4)
+    }
 
-            .alert("撤销长期完全访问？", isPresented: Binding(get: { revokeID != nil },
-                    set: { if !$0 { revokeID = nil } }), presenting: revokeID) { id in
-                Button("撤销并停止相关任务", role: .destructive) { revokeLong(id) }
-                Button("取消", role: .cancel) {}
-            } message: { _ in
-                Text("该服务器上使用长期授权的排队和执行中任务都将停止。已执行的操作不会自动撤销。")
-            }
-            .alert("在服务器上退出 Codex？", isPresented: $confirmLogout) {
-                Button("退出登录", role: .destructive) { authenticate(.logout) }
-                Button("取消", role: .cancel) {}
-            } message: { Text("长期授权将失效。任务历史和工作副本会保留。") }
+    private func sheet(_ item: StudioPanel) -> some View {
+        VStack(spacing: 0) {
+            panelHeader(item)
+            Divider().overlay(Color.lilac.opacity(0.14))
+            panelContent(item)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         }
+        .background(Color.ink.ignoresSafeArea())
+        .alert("撤销长期完全访问？", isPresented: Binding(get: { revokeID != nil },
+                set: { if !$0 { revokeID = nil } }), presenting: revokeID) { id in
+            Button("撤销并停止相关任务", role: .destructive) { revokeLong(id) }
+            Button("取消", role: .cancel) {}
+        } message: { _ in
+            Text("该服务器上使用长期授权的排队和执行中任务都将停止。已执行的操作不会自动撤销。")
+        }
+        .alert("在服务器上退出 Codex？", isPresented: $confirmLogout) {
+            Button("退出登录", role: .destructive) { authenticate(.logout) }
+            Button("取消", role: .cancel) {}
+        } message: { Text("长期授权将失效。任务历史和工作副本会保留。") }
         .tint(Color.cream).preferredColorScheme(.dark)
         .interactiveDismissDisabled(review != nil || (busy && item == .settings))
         .presentationDetents([.large])
@@ -906,7 +923,7 @@ struct Workbench: View {
                 })) {
                     ForEach(["read","write","deploy"], id: \.self) { Text(taskModes[$0] ?? $0).tag($0) }
                     if account?.supportsFull == true { Text("完全访问").tag("full") }
-                }.accessibilityIdentifier("workbench.mode")
+                }.pickerStyle(.menu).accessibilityIdentifier("workbench.mode")
                 if mode != "full" {
                     Text(mode == "read" ? "只检查项目，不修改文件。" :
                         mode == "write" ? "允许修改工作副本和执行测试。" :
@@ -1094,7 +1111,7 @@ struct Workbench: View {
             Picker("模型", selection: optionsModel) {
                 Text("服务器默认").tag("")
                 ForEach(modelOptions, id: \.self) { id in Text(modelLabel(id)).tag(id) }
-            }.accessibilityIdentifier("workbench.model")
+            }.pickerStyle(.menu).accessibilityIdentifier("workbench.model")
             TextField("也可手动填写模型 ID", text: optionsModel)
                 .textInputAutocapitalization(.never).autocorrectionDisabled()
                 .accessibilityIdentifier("workbench.manualModel")
@@ -1106,7 +1123,7 @@ struct Workbench: View {
                 if !effort.isEmpty && !strengths(model).contains(effort) {
                     Text("需重选 · \(effort)").tag(effort)
                 }
-            }.accessibilityIdentifier("workbench.effort")
+            }.pickerStyle(.menu).accessibilityIdentifier("workbench.effort")
             Button { authenticate(.catalog) } label: {
                 HStack {
                     Label("刷新可用模型", systemImage: "arrow.clockwise")

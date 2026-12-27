@@ -15,6 +15,7 @@ final class GrantConsentTests: XCTestCase {
         // Resolve the accessibility query every time. The first sheet can
         // disappear and be replaced between two observations.
         let confirm = app.buttons["workbench.long.confirm"].firstMatch
+        let header = app.descendants(matching: .any)["workbench.panel.title"].firstMatch
         for attempt in 1...2 {
             let cutoff = ProcessInfo.processInfo.systemUptime + 20
             var sawDisabled = false
@@ -28,6 +29,14 @@ final class GrantConsentTests: XCTestCase {
                     if !confirm.isEnabled {
                         sawDisabled = true
                     } else if sawDisabled && confirm.isHittable {
+                        // The 423 crash was in UINavigationBar layout during
+                        // authentication. Check the stable, custom title on
+                        // both the initial confirmation and the retry.
+                        XCTAssertTrue(header.exists, "Missing panel title on attempt \(attempt)")
+                        XCTAssertEqual(header.label, "风险确认")
+                        XCTAssertFalse(header.frame.isEmpty)
+                        XCTAssertFalse(app.navigationBars.firstMatch.exists,
+                                       "Unexpected navigation bar on attempt \(attempt)")
                         confirm.tap()
                         tapped = true
                         break

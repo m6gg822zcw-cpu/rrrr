@@ -121,4 +121,4 @@ grep -E 'Test Case .*testConsentAndRetry.*passed|Executed 1 test, with 0 failure
     tail -50 .build/grant-ui.log | cut -c1-350
     exit 1
 }
-echo 'XCUITest tapped both long-access confirmations and saw the final in-app marker'
+echo 'XCUITest verified no system navigation bar, tapped both confirmations and saw the final in-app marker'

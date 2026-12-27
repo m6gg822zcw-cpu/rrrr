@@ -11,8 +11,8 @@ concurrency:
   cancel-in-progress: true
 jobs:
   preview:
-    # Use Apple silicon. A rerun tries the pool with an iOS 18 runtime.
-    runs-on: ${{ github.run_attempt == 1 && 'macos-26' || 'macos-15' }}
+    # Use Apple silicon. Prefer the pool with an iOS 18 runtime for this regression.
+    runs-on: ${{ github.run_attempt == 1 && 'macos-15' || 'macos-26' }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5

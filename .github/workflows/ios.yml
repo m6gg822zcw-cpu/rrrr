@@ -8,10 +8,10 @@ permissions:
   contents: read
 concurrency:
   group: yundu-ios-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.event_name == 'push' }}
 jobs:
   build:
-    runs-on: ${{ github.run_attempt == 1 && 'macos-26' || 'macos-15' }}
+    runs-on: ${{ github.run_attempt == 1 && 'macos-15' || 'macos-26' }}
     timeout-minutes: 45
     env:
       LC_ALL: en_US.UTF-8
@@ -21,6 +21,11 @@ jobs:
           persist-credentials: false
       - name: Toolchain
         run: |
+          dev=$(find /Applications -maxdepth 1 -name 'Xcode_26*.app' -print | sort -V | tail -1)
+          if [[ -n "$dev" ]]; then
+            export DEVELOPER_DIR="$dev/Contents/Developer"
+            echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
+          fi
           xcodebuild -version
           command -v xcodegen || HOMEBREW_NO_AUTO_UPDATE=1 brew install xcodegen
       - name: Compile and inspect unsigned iPhone application

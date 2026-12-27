@@ -25,7 +25,7 @@ enum GrantStep: String {
         }
     }
     // Do not mistake a 4.2.2 G04 marker for an interruption in this build.
-    static let location = URL.applicationSupportDirectory.appendingPathComponent("grant-stage-424")
+    static let location = URL.applicationSupportDirectory.appendingPathComponent("grant-stage-425")
     static func previous() -> GrantStep? {
         guard let data = try? Data(contentsOf: location) else { return nil }
         return GrantStep(rawValue: String(decoding: data, as: UTF8.self))
