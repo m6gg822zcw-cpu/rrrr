@@ -1,5 +1,5 @@
 """Run only on a fresh, ephemeral CI runner. Never logs in or submits a model request."""
-import asyncio, os, sys, tempfile
+import asyncio, os, sys, tempfile, subprocess
 from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"server"))
 import agent
@@ -25,11 +25,13 @@ async def main():
     if os.getenv("GITHUB_ACTIONS")!="true" or os.getuid()==0:
         raise SystemExit("Requires a fresh non-root GitHub-hosted Linux runner")
     # Put the official binary and CLI companion files into a disposable folder.
-    with tempfile.TemporaryDirectory() as d:
+    with tempfile.TemporaryDirectory(dir=Path.home()) as d:
         path=Path(d)
         deploy.COD=path/"bin/codex"
         deploy.install_binary()
-        agent.BINARY=str(deploy.COD)
+        assert not os.path.lexists(agent.BINARY)
+        # Match the installed path in :minimal. CODEX_HOME cannot be under /tmp.
+        subprocess.run(["sudo","install","-m","0755",str(deploy.COD),agent.BINARY],check=True)
         print(deploy.run(agent.BINARY,"--version"),flush=True)
         (path/"workspace").mkdir(mode=0o700)
         workbench=agent.Workbench(path)
