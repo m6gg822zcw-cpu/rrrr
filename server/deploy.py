@@ -212,6 +212,16 @@ def stats():
         rx+=int(fields[0]); tx+=int(fields[8])
     return sum(a),sum(a[3:5]),rx,tx,time.monotonic()
 
+def installed_version():
+    try:
+        contents=read_at(LIB,"agent.py",1000000)
+        found=re.search(br'(?m)^VERSION = "([0-9]+[.][0-9]+)"$',contents)
+        if not found:
+            return "4.0"
+        return found.group(1).decode()
+    except (Fault,OSError):
+        return ""
+
 def health(p):
     t,j,r,w,s=stats()
     time.sleep(.24)
@@ -223,6 +233,7 @@ def health(p):
               disk=round(disk.used/disk.total*100,1),uptime=int(float(Path("/proc/uptime").read_text().split()[0])),
               rx=max(0,int((r2-r)/(s2-s))),tx=max(0,int((w2-w)/(s2-s))),
               site=str(p or ""),origin="",containers=[],tlsDays=-1,codex="",backup=False)
+    info["bridge"] = installed_version()
     if COD.is_file():
         version=run(COD,"--version",required=False,timeout=3) or ""
         info["codex"]=version if re.fullmatch(r"codex(?:-cli)? [0-9a-zA-Z.\-]+",version) else "已安装"
@@ -236,7 +247,8 @@ def health(p):
         for line in rows.splitlines():
             if re.fullmatch("(studio|egress|console|edge) [a-z]+",line):
                 k,v=line.split()
-                info["containers"].append(dict(name=k,state=v))
+                if not any(a["name"]==k for a in info["containers"]):
+                    info["containers"].append(dict(name=k,state=v))
         cert=p/(cfg.get("YUNDU_TLS_DIR") or "tls")/"fullchain.pem"
         if cert.is_file():
             with contextlib.suppress(Exception):
@@ -245,7 +257,7 @@ def health(p):
     return info
 
 def fetch(url,limit=1500000):
-    headers={"User-Agent":"YunduInstaller/4.0","Accept":"*/*"}
+    headers={"User-Agent":"YunduInstaller/4.1","Accept":"*/*"}
     try:
         opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
         with opener.open(urllib.request.Request(url,headers=headers),timeout=120) as r:
@@ -308,7 +320,7 @@ def install_binary():
     run(COD,"--version",error="Codex 安装验证失败")
 
 SERVICE="""[Unit]
-Description=Yundu 4 private Codex workbench
+Description=Yundu 4.1 private Codex workbench
 After=network-online.target
 
 [Service]
@@ -316,6 +328,7 @@ Type=simple
 User=yundu-codex
 Group=yundu-codex
 WorkingDirectory=/var/lib/yundu4
+InaccessiblePaths=-/var/lib/yundu4-ops -/run/yundu4-ops -/run/docker.sock -/run/containerd
 Environment=HOME=/var/lib/yundu4
 Environment=PATH=/usr/local/bin:/usr/bin:/bin
 ExecStart=/usr/bin/python3 -I /usr/local/lib/yundu4/agent.py --serve
@@ -359,15 +372,16 @@ def setup_codex(agent,site):
         apt("ca-certificates","git","bubblewrap",*(["sudo"] if UID else []))
     install_binary()
     entry=account()
-    require(b"--serve" in agent and b"--worker" in agent,"工作台组件不完整")
+    require(b"--serve" in agent and b"--worker" in agent and b'VERSION = "4.1"' in agent,
+            "工作台组件版本不匹配，请使用 4.1 客户端重新连接")
     compile(agent,"agent.py","exec")
     LIB.mkdir(parents=True,exist_ok=True,mode=0o755)
     LIB.chmod(0o755)
     worker=LIB/"agent.py"
     unit=Path("/etc/systemd/system/yundu4-codex.service")
-    dirty=not worker.exists() or worker.read_bytes()!=agent or not unit.exists() or unit.read_bytes()!=SERVICE.encode()
-    atomic(worker,agent,0o644)
-    atomic(unit,SERVICE.encode(),0o644)
+    previous=worker.read_bytes() if worker.exists() else None
+    prior_unit=unit.read_bytes() if unit.exists() else None
+    dirty=previous!=agent or prior_unit!=SERVICE.encode()
     if UID:
         name=pwd.getpwuid(UID).pw_name
         require(re.fullmatch("[a-zA-Z_][a-zA-Z0-9_-]*", name),"SSH 用户名不适用于工作台授权")
@@ -382,14 +396,37 @@ def setup_codex(agent,site):
             "工作副本路径或所有者异常，已停止")
     if site:
         seed(site,entry)
-    run("systemctl","daemon-reload")
-    run("systemctl","enable","yundu4-codex.service")
-    run("systemctl","restart" if dirty else "start","yundu4-codex.service")
-    for i in range(25):
-        if (HOME/"agent.sock").is_socket() and run("systemctl","is-active","yundu4-codex.service",required=False)=="active":
-            return
-        time.sleep(.4)
-    raise Fault("工作台服务未就绪，请检查 Codex 版本及系统服务")
+    report(66 if site else 29,"校验工作台进程与本地通信")
+    install_worker(worker,unit,agent,previous,prior_unit,dirty)
+
+def install_worker(worker,unit,agent,previous,prior_unit,dirty):
+    svc="yundu4-codex.service"
+    try:
+        if dirty:
+            atomic(worker,agent,0o644)
+            atomic(unit,SERVICE.encode(),0o644)
+        run("systemctl","daemon-reload")
+        run("systemctl","enable",svc)
+        run("systemctl","restart" if dirty else "start",svc)
+        # A stale socket remains after SIGKILL. Check the new daemon through the real RPC route.
+        for _ in range(25):
+            if (HOME/"agent.sock").is_socket() and run("systemctl","is-active",svc,required=False)=="active":
+                reply=as_worker("/usr/bin/python3","-I",worker,"--worker",
+                                stdin=encode({"op":"history"}),timeout=4,required=False)
+                if reply:
+                    with contextlib.suppress(ValueError,TypeError,AttributeError):
+                        if json.loads(reply).get("ok") is True:
+                            return
+            time.sleep(.4)
+        raise Fault("工作台本地通信检查失败，请检查系统服务")
+    except Exception as exc:
+        if dirty and previous is not None and prior_unit is not None:
+            atomic(worker,previous,0o644)
+            atomic(unit,prior_unit,0o644)
+            run("systemctl","daemon-reload",required=False)
+            run("systemctl","restart",svc,required=False)
+            raise Fault("工作台更新未通过检查。已恢复原程序，请核对服务状态") from exc
+        raise
 
 def hash_map(files):
     return {k:digest(v) for k,v in files.items()}

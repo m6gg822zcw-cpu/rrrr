@@ -44,7 +44,7 @@ struct ServerList:View {
     }
     func edit(_ s:Server?) {
         dismiss()
-        Task { try? await Task.sleep(for:.milliseconds(380));hub.edit(s) }
+        Task { try? await Task.sleep(for:.milliseconds(380)); if !hub.locked && !Task.isCancelled { hub.edit(s) } }
     }
 }
 struct ServerEditor:View {
@@ -59,6 +59,10 @@ struct ServerEditor:View {
     @State private var errorText=""
     @State private var pendingPin:String?
     @State private var saved=false
+    @State private var validating: Task<Void,Never>?
+    @State private var importingFile: Task<Void,Never>?
+    @State private var activeLink:Channel?
+    @State private var loadingEntry=false
     init(initial:Server?) {
         self.initial=initial
         _node=State(initialValue:initial ?? Server())
@@ -94,34 +98,56 @@ struct ServerEditor:View {
                     if let pin=initial?.pin, !pin.isEmpty {
                         Text(pin).font(.caption2.monospaced()).foregroundStyle(Color.dusk).textSelection(.enabled)
                     }
-                    Button { Task { await check() } } label: {
+                    Button { startCheck() } label: {
                         if busy { ProgressView().tint(Color.ink) } else { Text("验证并连接") }
                     }.buttonStyle(Gilt())
-                }.disabled(busy).padding(21).frame(maxWidth:640)
+                }.disabled(busy || loadingEntry).padding(21).frame(maxWidth:640)
             }.scrollDismissesKeyboard(.interactively).background(Aurora())
             .navigationTitle(initial==nil ? "添加服务器":"连接设置").navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement:.cancellationAction) { Button("取消") { dismiss() }.disabled(busy) } }
+            .toolbar { ToolbarItem(placement:.cancellationAction) { Button("取消") { reset(); dismiss() } } }
             .fileImporter(isPresented:$importing,allowedContentTypes:[.data]) { result in
-                do {
-                    let file=try result.get()
-                    let opened=file.startAccessingSecurityScopedResource()
-                    defer { if opened { file.stopAccessingSecurityScopedResource() } }
-                    guard (try file.resourceValues(forKeys:[.fileSizeKey]).fileSize ?? Int.max) <= 16384 else { throw Notice("文件过大，请选择 OpenSSH 私钥。") }
-                    entry.secret=try String(contentsOf:file,encoding:.utf8)
-                } catch { errorText=error.localizedDescription }
+                importingFile?.cancel()
+                importingFile=Task {
+                    do {
+                        let file=try result.get()
+                        let pem=try await Task.detached(priority:.userInitiated) {
+                            let opened=file.startAccessingSecurityScopedResource()
+                            defer { if opened { file.stopAccessingSecurityScopedResource() } }
+                            let handle=try FileHandle(forReadingFrom:file)
+                            defer { try? handle.close() }
+                            guard let data=try handle.read(upToCount:16385), data.count<=16384,
+                                  let key=String(data:data,encoding:.utf8) else { throw Notice("请选择有效的 OpenSSH 私钥文件。") }
+                            return key
+                        }.value
+                        if !Task.isCancelled && !busy && node.useKey { entry.secret=pem }
+                    } catch { if !Task.isCancelled { errorText=error.localizedDescription } }
+                }
             }
             .alert("核对 SSH 主机指纹",isPresented:Binding(get:{pendingPin != nil},set:{if !$0 { pendingPin=nil }}),presenting:pendingPin) { pin in
-                Button("已核对，信任并连接") { node.pin=pin; Task { await check(accepted:pin) } }
+                Button("已核对，信任并连接") { startCheck(accepted:pin) }
                 Button("取消",role:.cancel) {}
             } message:{ pin in Text("\(node.host)\n\n\(pin)\n\n请与云服务器控制台提供的主机公钥指纹逐字核对。") }
         }
         .privacySensitive().interactiveDismissDisabled(busy)
-        .onAppear {
-            if let s=initial,!saved { entry=(try? Vault.read(s.id)) ?? VaultEntry(); saved=true }
+        .task {
+            guard let s=initial,!saved else { return }
+            loadingEntry=true
+            defer { loadingEntry=false }
+            let value=try? await Vault.shared.read(s.id)
+            if !Task.isCancelled { entry=value ?? VaultEntry(); saved=true }
         }
+        .onDisappear { if !importing { reset() } }
+    }
+    private func reset() {
+        validating?.cancel(); importingFile?.cancel()
+        if let link=activeLink { activeLink=nil; Task { await link.close() } }
+    }
+    private func startCheck(accepted:String?=nil) {
+        guard !busy else { return }
+        validating=Task { await check(accepted:accepted) }
     }
     @MainActor func check(accepted:String?=nil) async {
-        guard !busy else { return }
+        guard !busy && !Task.isCancelled && !hub.locked else { return }
         busy=true; errorText=""
         defer { busy=false }
         var s=node
@@ -143,14 +169,23 @@ struct ServerEditor:View {
         s.pin=accepted ?? initial?.pin ?? ""
         if s.name.isEmpty { s.name=s.host }
         let link=Channel(s,entry:entry)
+        activeLink=link
         do {
             try await link.prepare()
+            try Task.checkCancellation()
             guard !s.pin.isEmpty else { throw Notice("未验证主机指纹。") }
             if let old=initial, old.base != s.base { await WebConsole.clear(id:old.id) }
-            try hub.save(s,entry:entry,link:link)
+            try Task.checkCancellation()
+            activeLink=nil
+            try await hub.save(s,entry:entry,link:link)
             dismiss()
-        } catch let err as HostKeyChallenge { pendingPin=err.fingerprint; await link.close() }
-        catch { errorText=error.localizedDescription; await link.close() }
+        } catch let err as HostKeyChallenge {
+            if !Task.isCancelled { pendingPin=err.fingerprint }
+            activeLink=nil; await link.close()
+        } catch {
+            if !Task.isCancelled { errorText=error.localizedDescription }
+            activeLink=nil; await link.close()
+        }
     }
 }
 struct JobTile:View {
@@ -175,7 +210,7 @@ struct DeployPage:View {
     @State private var agreed=false
     @State private var action:String?
     var fresh:Bool { hub.health?.site.isEmpty==true }
-    let labels=["install":"一键部署","codex":"仅安装或更新 Codex","backup":"创建私有备份","restart":"重启云渡服务","upgrade":"应用内置网关版本","rollback":"回滚站点代码","publish":"发布 Codex 修改"]
+    let labels=["install":"一键部署","codex":"仅安装或更新 Codex 工作台","backup":"创建私有备份","restart":"重启云渡服务","upgrade":"应用内置网关版本","rollback":"回滚站点代码","publish":"发布 Codex 修改"]
     var unavailable:Bool { !hub.ready || hub.busy || hub.job?.busy==true }
     var body:some View {
         NavigationStack {
@@ -241,7 +276,7 @@ struct DeployPage:View {
         let name=hub.active?.host ?? ""
         switch op {
         case "install","codex":
-            return op=="install" && fresh ? "将在 \(name) 安装 Docker、配置站点与证书并启动 Codex。请确认云防火墙已放行证书和网页端口。":"将在 \(name) 安装或更新 Codex 和后台服务。运行中的任务可能中断。"
+            return op=="install" && fresh ? "将在 \(name) 安装 Docker、配置站点与证书并启动 Codex。请确认云防火墙已放行证书和网页端口。":"将在 \(name) 安装或更新 4.1 工作台服务。已有的 Codex CLI 会复用，站点和账号数据保持不变。运行中的任务可能中断。"
         case "publish":return "将工作副本发布到 \(name)。请先在 Codex 中核对修改内容。服务会短暂中断，发布失败将尝试恢复原代码。"
         case "backup":return "在 \(name) 创建本地备份，包含私有设置和数据库。请确保磁盘空间充足。"
         case "upgrade":return "使用随 App 提供的 3.2.3 网关源文件更新 \(name)，可能覆盖自定义改动。"

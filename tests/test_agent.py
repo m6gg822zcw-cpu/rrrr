@@ -3,10 +3,12 @@ import asyncio
 import base64
 import json
 import os
+import sqlite3
 from pathlib import Path
 import struct
 import sys
 import tempfile
+import time
 import unittest
 import uuid
 from unittest import mock
@@ -85,6 +87,12 @@ class InboxTests(unittest.TestCase):
             command = agent.profile(self.root/"workspace",self.root,mode)
             self.assertEqual(command[:2],[agent.BINARY,"app-server"])
             self.assertIn('approval_policy="never"', command)
+            if mode=="full":
+                self.assertIn('default_permissions=":danger-full-access"',command)
+                config={"default_permissions":":danger-full-access","web_search":"disabled","approval_policy":"never"}
+                agent.check_profile(config,self.root/"workspace",self.root,mode)
+                self.assertRaises(agent.SafeError,agent.check_profile,config,self.root/"workspace",self.root,"write")
+                continue
             self.assertIn('permissions.yundu.network.enabled=false',command)
             settings = " ".join(command)
             self.assertIn('workspace"="read"' if mode=="read" else 'workspace"="write"',settings)
@@ -105,6 +113,42 @@ class InboxTests(unittest.TestCase):
             self.assertNotIn(item,cleaned)
         self.assertTrue(cleaned.startswith("ok"))
         self.assertTrue(cleaned.endswith("end"))
+
+    def test_outer_service_boundary(self):
+        with mock.patch.object(agent.os,"getuid",return_value=0):
+            self.assertRaises(agent.SafeError,agent.isolate,self.root/"workspace",self.root,["test"])
+        (self.root/"workspace").mkdir()
+        (self.root/".codex").mkdir(mode=0o700)
+        with mock.patch.object(agent.os,"access",return_value=True):
+            if os.getuid()==0:
+                self.skipTest("Need unprivileged user")
+            args=agent.isolate(self.root/"workspace",self.root,["test"])
+            self.assertIn("--die-with-parent",args)
+            self.assertIn("--unshare-pid",args)
+            self.assertNotIn("--unshare-net",args)
+            self.assertIn("--ro-bind-try",args)
+            self.assertNotIn(str(self.root/".workbench"),args)
+            self.assertNotIn(str(self.root/"agent.sock"),args)
+            (self.root/".codex/auth.json").symlink_to("/etc/passwd")
+            self.assertRaises(agent.SafeError,agent.isolate,self.root/"workspace",self.root,["test"])
+
+    def test_legacy_history_migration(self):
+        tid=identifier()
+        db=sqlite3.connect(self.root/"history.db")
+        db.execute("CREATE TABLE task(id TEXT PRIMARY KEY, state TEXT, title TEXT, mode TEXT, "
+                   "model TEXT, effort TEXT, created INTEGER, thread TEXT, project TEXT, nonce TEXT)")
+        db.execute("INSERT INTO task VALUES(?,?,?,?,?,?,?,?,?,?)",
+                   (tid,"completed","old work","write","demo","low",22,"thread","",""))
+        db.commit()
+        db.close()
+        for _ in range(2):
+            store=agent.Store(self.root)
+            old=store.public(tid)
+            self.assertEqual(old["title"],"old work")
+            self.assertTrue(old["can_resume"])
+            self.assertEqual(old["minutes"],0)
+            self.assertIsNone(old["expires"])
+            store.db.close()
 
 
 class Simulator:
@@ -139,12 +183,17 @@ class Simulator:
         if method=="model/list":
             return {"data":[{"model":"demo"},{"model":"removed","hidden":True}]}
         if method=="config/read":
+            if self.mode=="full":
+                return {"config":{"default_permissions":":danger-full-access",
+                                  "approval_policy":"never","web_search":"disabled"}}
             effective = {"filesystem":agent.filesystem(self.root,self.home,self.mode),
                          "network":{"enabled":False}}
             return {"config":{"default_permissions":"yundu","permissions":{"yundu":effective},
                               "approval_policy":"never","web_search":"disabled"}}
         if method in ("thread/start","thread/resume"):
             sandbox = "readOnly" if self.mode=="read" else "workspaceWrite"
+            if self.mode=="full" and not self.unsafe:
+                sandbox="dangerFullAccess"
             return {"thread":{"id":params.get("threadId",identifier())},
                     "sandbox":{"type":sandbox,"networkAccess":self.unsafe},
                     "approvalPolicy":params.get("approvalPolicy"),"cwd":params["cwd"]}
@@ -211,6 +260,172 @@ class WorkbenchTests(unittest.IsolatedAsyncioTestCase):
                 return await self.send("poll",id=tid)
             await asyncio.sleep(.003)
         self.fail("task failed to reach expected state")
+
+    async def test_dynamic_catalog_pagination_and_manual_refresh(self):
+        initial=await self.send("status")
+        self.assertEqual(initial["apiVersion"],"4.1")
+        self.assertTrue(initial["fullAccess"])
+        self.assertEqual(initial["catalog"][0]["id"],"demo")
+        rpc=self.app.login
+        prior=rpc.call
+        pages=[]
+        async def fetch(method,params,timeout=35):
+            if method!="model/list":
+                return await prior(method,params,timeout)
+            pages.append(params.get("cursor"))
+            if not params.get("cursor"):
+                return {"data":[{"model":"model/a","id":"unused","displayName":"Name","isDefault":True,
+                                 "defaultReasoningEffort":"high",
+                                 "supportedReasoningEfforts":[{"reasoningEffort":"low"},{"reasoningEffort":"high"}]},
+                                {"model":"bad secret"}, {"model":"sk-hidden"},{"model":"x","hidden":True}],
+                        "nextCursor":"page-2"}
+            return {"data":[{"model":"model/a"},{"id":"base","supportedReasoningEfforts":["medium"]}],
+                    "nextCursor":"page-2"}
+        rpc.call=fetch
+        self.assertEqual((await self.send("status"))["models"],["demo"])
+        result=await self.send("status",refresh=True)
+        self.assertEqual(pages,[None,"page-2"])
+        self.assertEqual(result["models"],["model/a","base"])
+        self.assertEqual(result["catalog"][0],dict(id="model/a",name="Name",isDefault=True,
+                                                   defaultEffort="high",efforts=["low","high"]))
+        self.assertEqual(result["catalog"][1]["efforts"],["medium"])
+
+    async def test_full_access_requires_fresh_approval_and_resume(self):
+        for value in (0,-1,1,60,"5",True,5.0,None):
+            with self.assertRaises(agent.SafeError):
+                await self.send("start",mode="full",minutes=value,prompt="review")
+        req=await self.send("start",mode="full",minutes=15,prompt="review")
+        self.assertEqual(req["state"],"approval")
+        self.assertEqual(req["minutes"],15)
+        self.assertLessEqual(req["expires"],time.time()+120)
+        self.assertEqual(len(self.created),1)
+        tid=req["id"]
+        for args in ({},{"biometric":False},{"biometric":1},{"biometric":True,"nonce":"forged"}):
+            with self.assertRaises(agent.SafeError):
+                await self.send("approve",id=tid,allow=True,**{"nonce":req["nonce"],**args})
+        cmd=dict(id=tid,nonce=req["nonce"],allow=True,biometric=True)
+        approved=await self.send("approve",**cmd)
+        self.assertIsNone(approved["nonce"])
+        self.assertLess(abs(approved["expires"]-time.time()-900),3)
+        with self.assertRaises(agent.SafeError):
+            await self.send("approve",**cmd)
+        proc=await self.wait_for(tid)
+        self.assertEqual(proc.mode,"full")
+        with self.assertRaises(agent.SafeError):
+            await self.send("steer",id=tid,prompt="do something")
+        await self.send("steer",id=tid,prompt="do something",biometric=True)
+        self.assertEqual((await self.send("poll",id=tid))["expires"],approved["expires"])
+        proc.finish()
+        old=await self.wait_for(tid,False)
+        self.assertIsNone(old["expires"])
+        self.assertNotIn(tid,self.app.timeouts)
+        follow=await self.send("resume",id=tid,prompt="follow",minutes=30,model="m2",effort="xhigh")
+        self.assertEqual(follow["state"],"approval")
+        self.assertNotEqual(follow["nonce"],req["nonce"])
+        self.assertEqual(follow["minutes"],30)
+        with self.assertRaises(agent.SafeError):
+            await self.send("approve",**{**cmd,"id":follow["id"]})
+        await self.send("approve",id=follow["id"],nonce=follow["nonce"],allow=True,biometric=True)
+        job=await self.wait_for(follow["id"])
+        self.assertEqual(dict(job.calls)["thread/resume"]["model"],"m2")
+        self.assertEqual(dict(job.calls)["turn/start"]["effort"],"xhigh")
+        self.assertEqual((await self.send("stop",id=follow["id"]))["state"],"cancelled")
+        self.assertTrue(job.exited.is_set())
+
+    async def test_full_access_token_timeout_and_queue_expiry(self):
+        first=await self.send("start",mode="full",prompt="expire")
+        with mock.patch.object(agent.time,"time",return_value=first["expires"]):
+            with self.assertRaises(agent.SafeError):
+                await self.send("approve",id=first["id"],allow=True,nonce=first["nonce"],biometric=True)
+        self.assertEqual((await self.send("poll",id=first["id"]))["state"],"cancelled")
+        self.assertFalse(self.app.approval)
+        queue=(await self.send("start",mode="write",prompt="queue"))["id"]
+        normal=await self.wait_for(queue)
+        pending=await self.send("start",mode="full",prompt="expire waiting")
+        await self.send("approve",id=pending["id"],nonce=pending["nonce"],biometric=True,allow=True)
+        self.app.expire(pending["id"])
+        cancelled=await self.wait_for(pending["id"],False)
+        self.assertEqual(cancelled["state"],"cancelled")
+        normal.finish()
+        await self.wait_for(queue,False)
+        self.assertEqual(len(self.created),2)
+        running=await self.send("start",mode="full",prompt="expire running")
+        tid=running["id"]
+        await self.send("approve",id=tid,nonce=running["nonce"],biometric=True,allow=True)
+        proc=await self.wait_for(tid)
+        self.app.expire(tid)
+        result=await self.wait_for(tid,False)
+        self.assertTrue(proc.exited.is_set())
+        self.assertEqual(result["state"],"cancelled")
+        self.assertNotIn(tid,self.app.timeouts)
+        self.assertIn("到期",str(result))
+        self.assertIsNone(result["expires"])
+
+    async def test_full_no_fallback_or_mode_escalation(self):
+        request=await self.send("start",mode="read",prompt="test")
+        proc=await self.wait_for(request["id"])
+        proc.finish()
+        await self.wait_for(request["id"],False)
+        with self.assertRaises(agent.SafeError):
+            await self.send("resume",id=request["id"],mode="full",prompt="test")
+        self.unsafe=True
+        request=await self.send("start",mode="full",prompt="test")
+        await self.send("approve",id=request["id"],allow=True,biometric=True,nonce=request["nonce"])
+        self.assertEqual((await self.wait_for(request["id"],False))["state"],"failed")
+        self.assertNotIn("turn/start",dict(self.created[-1].calls))
+        self.app.can_full=False
+        with self.assertRaises(agent.SafeError):
+            await self.send("start",mode="full",prompt="test")
+
+    async def test_live_terminal_output_redaction_and_clipping(self):
+        tid=(await self.send("start",prompt="build"))["id"]
+        rpc=await self.wait_for(tid)
+        push=rpc.notify
+        event="item/commandExecution/outputDelta"
+        push("item/started",{"item":{"type":"commandExecution","id":"a","command":"run tests"}})
+        push(event,{"itemId":"a","delta":"starting\npass"})
+        live=await self.send("poll",id=tid)
+        self.assertEqual([e["text"] for e in live["events"] if e["kind"]=="output"],["starting\n"])
+        for part in ("wo","rd=TOPSECRET\n","\x1b[31mhello\x1b[0m\nsk-","supersecret\n","final"):
+            push(event,{"itemId":"a","delta":part})
+        push("item/completed",{"item":{"type":"commandExecution","id":"a","aggregatedOutput":"duplicate","exitCode":0}})
+        push(event,{"itemId":"b","delta":"-----BE"})
+        push(event,{"itemId":"b","delta":"GIN PRIVATE KEY-----\nPRIVATE_DATA\n"})
+        push("item/completed",{"item":{"type":"commandExecution","id":"b","aggregatedOutput":"duplicate","exitCode":0}})
+        push(event,{"itemId":"c","delta":"q"*(agent.MAX_OUTPUT_BYTES+1)})
+        push("item/completed",{"item":{"type":"agentMessage","id":"d","text":"final answer"}})
+        rpc.finish()
+        result=await self.wait_for(tid,False)
+        text="".join(x["text"] for x in result["events"])
+        for bad in ("TOPSECRET","supersecret","PRIVATE_DATA","duplicate","\x1b"):
+            self.assertNotIn(bad,text)
+        for good in ("starting","hello","final","final answer","终端输出已到上限"):
+            self.assertIn(good,text)
+        self.assertEqual(result["state"],"completed")
+
+    async def test_tail_and_resume_override_preserve_existing_data(self):
+        tid=(await self.send("start",mode="read",prompt="hi",model="previous",effort="high"))["id"]
+        proc=await self.wait_for(tid)
+        for i in range(150):
+            self.app.store.log(tid,"message",f"part-{i}")
+        tail=await self.send("poll",id=tid,tail=True)
+        self.assertTrue(tail["tailTruncated"])
+        self.assertFalse(tail["more"])
+        self.assertEqual(tail["events"][-1]["text"],"part-149")
+        self.assertEqual(len(tail["events"]),120)
+        with self.assertRaises(agent.SafeError):
+            await self.send("poll",id=tid,tail=True,after=1)
+        proc.finish()
+        await self.wait_for(tid,False)
+        next_tid=(await self.send("resume",id=tid,prompt="new",model="updated",effort="low"))["id"]
+        nxt=await self.wait_for(next_tid)
+        self.assertEqual(dict(nxt.calls)["thread/resume"]["model"],"updated")
+        self.assertEqual(dict(nxt.calls)["turn/start"]["effort"],"low")
+        old=await self.send("poll",id=tid)
+        self.assertEqual(old["model"],"previous")
+        self.assertEqual(old["effort"],"high")
+        nxt.finish()
+        await self.wait_for(next_tid,False)
 
     async def test_login_logout_and_private_models(self):
         status = await self.send("status")

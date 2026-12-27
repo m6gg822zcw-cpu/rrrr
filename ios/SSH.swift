@@ -80,30 +80,78 @@ private final class PinValidator: NIOSSHClientServerAuthenticationDelegate, @unc
     }
 }
 
+// The app only accepts unencrypted OpenSSH Ed25519 files. Reject an unsupported
+// cipher, KDF, malformed size or mismatched key before opening any network socket.
+private enum ImportedKey {
+    private static func field(_ source: inout ByteBuffer) -> ByteBuffer? {
+        guard let n = source.readInteger(as: UInt32.self), Int(n) <= source.readableBytes else { return nil }
+        return source.readSlice(length: Int(n))
+    }
+
+    private static func string(_ source: inout ByteBuffer, equals value: String) -> Bool {
+        guard let bytes = field(&source) else { return false }
+        return bytes.readableBytesView.elementsEqual(value.utf8)
+    }
+
+    static func decode(_ input: String) throws -> Curve25519.Signing.PrivateKey {
+        guard input.utf8.count <= 16_384 else { throw SSHFailure.invalidKey }
+        let pem = input.replacingOccurrences(of: "\r", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let start = "-----BEGIN OPENSSH PRIVATE KEY-----"
+        let end = "-----END OPENSSH PRIVATE KEY-----"
+        guard pem.hasPrefix(start), pem.hasSuffix(end),
+              let encoded = Data(base64Encoded: String(pem.dropFirst(start.count).dropLast(end.count))
+                .replacingOccurrences(of: "\n", with: "")) else { throw SSHFailure.invalidKey }
+        var bytes = ByteBufferAllocator().buffer(capacity: encoded.count)
+        bytes.writeBytes(encoded)
+        guard bytes.readString(length: 15) == "openssh-key-v1\u{0}",
+              string(&bytes, equals: "none"), string(&bytes, equals: "none"),
+              string(&bytes, equals: ""), bytes.readInteger(as: UInt32.self) == 1,
+              var header = field(&bytes), string(&header, equals: "ssh-ed25519"),
+              let publicBytes = field(&header), publicBytes.readableBytes == 32, header.readableBytes == 0,
+              var body = field(&bytes), body.readableBytes % 8 == 0, bytes.readableBytes == 0,
+              let check = body.readInteger(as: UInt32.self), body.readInteger(as: UInt32.self) == check,
+              string(&body, equals: "ssh-ed25519"), let inner = field(&body), inner == publicBytes,
+              let pair = field(&body), pair.readableBytes == 64,
+              pair.readableBytesView.suffix(32).elementsEqual(publicBytes.readableBytesView),
+              field(&body) != nil, body.readableBytes < 8,
+              body.readableBytesView.enumerated().allSatisfy({ Int($0.element) == $0.offset + 1 }),
+              let key = try? Curve25519.Signing.PrivateKey(sshEd25519: pem),
+              key.publicKey.rawRepresentation.elementsEqual(publicBytes.readableBytesView)
+        else { throw SSHFailure.invalidKey }
+        return key
+    }
+}
+
+private actor TransferActivity {
+    private var last = ContinuousClock().now
+    func mark() { last = ContinuousClock().now }
+    func remaining(_ limit: Duration) -> Duration { limit - last.duration(to: ContinuousClock().now) }
+}
+
 actor RemoteSSH {
     private let config: SSHConfig
     private var channel: SSHClient?
     private var opening: Task<SSHClient, Error>?
     private var generation = 0
+    private var closed = false
+    private var files: SFTPClient?
+    private var openingFiles: Task<SFTPClient, Error>?
+    private var fileGeneration = 0
 
     init(_ config: SSHConfig) { self.config = config }
 
     private static func open(_ config: SSHConfig) async throws -> SSHClient {
-        guard (1...65535).contains(config.port), !config.host.isEmpty, !config.user.isEmpty,
-              !config.secret.isEmpty,
+        guard (1...65535).contains(config.port), (1...253).contains(config.host.utf8.count),
+              (1...255).contains(config.user.utf8.count), (1...16_384).contains(config.secret.utf8.count),
               config.host.rangeOfCharacter(from: .whitespacesAndNewlines) == nil,
               !config.host.contains("/"), !config.host.contains("@"),
-              !config.user.contains("\u{0}"), !config.host.contains("\u{0}") else {
+              !config.user.contains("\u{0}"), !config.host.contains("\u{0}"),
+              !config.secret.contains("\u{0}") else {
             throw SSHFailure.invalidConfig
         }
         let authentication: @Sendable () -> SSHAuthenticationMethod
         if config.useKey {
-            let pem = config.secret.replacingOccurrences(of: "\r", with: "")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            guard pem.utf8.count <= 16384,
-                  let key = try? Curve25519.Signing.PrivateKey(sshEd25519: pem) else {
-                throw SSHFailure.invalidKey
-            }
+            let key = try ImportedKey.decode(config.secret)
             authentication = { .ed25519(username: config.user, privateKey: key) }
         } else {
             authentication = { .passwordBased(username: config.user, password: config.secret) }
@@ -112,7 +160,7 @@ actor RemoteSSH {
         var settings = SSHClientSettings(host: config.host, port: config.port,
                                          authenticationMethod: authentication,
                                          hostKeyValidator: .custom(validator))
-        settings.connectTimeout = .seconds(15)
+        settings.connectTimeout = .seconds(12)
         do {
             let client = try await SSHClient.connect(to: settings)
             if Task.isCancelled {
@@ -127,46 +175,113 @@ actor RemoteSSH {
         }
     }
 
+    private func clearTransfers() {
+        fileGeneration &+= 1
+        openingFiles?.cancel()
+        openingFiles = nil
+        files = nil
+    }
+
+    private func disconnect(_ client: SSHClient) {
+        // A timer or completion from an old session must never close its replacement.
+        guard channel === client else { return }
+        generation &+= 1
+        clearTransfers()
+        channel = nil
+        // The parent SSH connection owns every subsystem and command channel.
+        Task { try? await client.close() }
+    }
+
+    private func check(_ client: SSHClient) throws {
+        try Task.checkCancellation()
+        guard !closed, channel === client, client.isConnected else { throw SSHFailure.expired }
+    }
+
     private func connected() async throws -> SSHClient {
         try Task.checkCancellation()
-        if let channel, channel.isConnected { return channel }
-        let epoch = generation
-        if let opening {
-            let client = try await opening.value
-            guard epoch == generation else { throw SSHFailure.expired }
-            return client
+        guard !closed else { throw CancellationError() }
+        if let channel {
+            if channel.isConnected { return channel }
+            disconnect(channel)
         }
-        let task = Task { [config] in try await Self.open(config) }
-        opening = task
-        defer { if generation == epoch { opening = nil } }
-        let client = try await task.value
-        guard generation == epoch else {
-            try? await client.close()
+        let epoch = generation
+        let client: SSHClient
+        if let opening {
+            client = try await opening.value
+        } else {
+            let task = Task { [config] in try await Self.open(config) }
+            opening = task
+            defer { opening = nil }
+            client = try await task.value
+            guard !closed else {
+                Task { try? await client.close() }
+                throw CancellationError()
+            }
+        }
+        guard !closed, epoch == generation, client.isConnected, channel == nil || channel === client else {
             throw SSHFailure.expired
         }
         channel = client
         return client
     }
 
+    // Citadel uses a distinct request ID for each operation and dispatches all
+    // requests on the SFTP event loop. Keep the subsystem alive across polls.
+    // Each upload still has its own exclusive file handle and unique path.
+    private func subsystem(for client: SSHClient) async throws -> SFTPClient {
+        try check(client)
+        if let files, files.isActive { return files }
+        let pending: Task<SFTPClient, Error>
+        if let openingFiles {
+            pending = openingFiles
+        } else {
+            clearTransfers()
+            pending = Task { try await client.openSFTP() }
+            openingFiles = pending
+        }
+        let id = fileGeneration
+        defer { if id == fileGeneration { openingFiles = nil } }
+        let opened = try await pending.value
+        guard fileGeneration == id, channel === client, opened.isActive else { throw SSHFailure.expired }
+        files = opened
+        try check(client)
+        return opened
+    }
+
+    private func monitor(_ client: SSHClient, limit: Duration, activity: TransferActivity? = nil) -> Task<Void, Never> {
+        Task { [weak self] in
+            do {
+                var remaining = limit
+                while remaining > .zero {
+                    try await Task.sleep(for: remaining)
+                    remaining = await activity?.remaining(limit) ?? .zero
+                }
+                try Task.checkCancellation()
+                await self?.expire(client)
+            } catch { /* completed, disconnected or cancelled */ }
+        }
+    }
+
+    private func expire(_ client: SSHClient) {
+        guard !Task.isCancelled else { return }
+        disconnect(client)
+    }
+
     // Never replay a failed command. Callers should inspect the task ID on reconnect.
     // Each command is a fixed launcher or a status request. User text travels via SFTP.
     func run(_ command: String) async throws -> String {
         let client = try await connected()
-        try Task.checkCancellation()
-        let expiry = Task {
-            try await Task.sleep(nanoseconds: 120_000_000_000)
-            try Task.checkCancellation()
-            try? await client.close()
-        }
+        try check(client)
+        let expiry = monitor(client, limit: .seconds(120))
         defer { expiry.cancel() }
         do {
             let result = try await client.executeCommand("(\n" + command + "\n) 2>/dev/null",
                                                          maxResponseSize: 8 * 1024 * 1024)
-            guard client.isConnected else { throw SSHFailure.expired }
+            try check(client)
             return String(decoding: result.readableBytesView, as: UTF8.self)
         } catch {
-            if Task.isCancelled { throw CancellationError() }
-            if !client.isConnected { throw SSHFailure.expired }
+            if Task.isCancelled || closed { throw CancellationError() }
+            if channel !== client || !client.isConnected { throw SSHFailure.expired }
             throw SSHFailure.command
         }
     }
@@ -182,52 +297,62 @@ actor RemoteSSH {
               path.range(of: "^[a-zA-Z0-9_.@/+\\-]+$", options: .regularExpression) != nil,
               !path.contains("\n"), !path.contains("\r") else { throw SSHFailure.path }
         let client = try await connected()
+        try check(client)
         let prefix = parts.dropLast().map(String.init).joined(separator: "/")
         let tmp = (prefix.isEmpty ? "" : prefix + "/") + ".incoming-" + UUID().uuidString
-        let expiry = Task {
-            try await Task.sleep(nanoseconds: 900_000_000_000)
-            try Task.checkCancellation()
-            try? await client.close()
-        }
+        let activity = TransferActivity()
+        // A large attachment may take minutes, but individual writes must progress.
+        let expiry = monitor(client, limit: .seconds(40), activity: activity)
         defer { expiry.cancel() }
+        var transfer: SFTPClient?
         do {
-            try await client.withSFTP { sftp in
-                var attributes = SFTPFileAttributes()
-                attributes.permissions = 0o600
-                do {
-                    try await sftp.withFile(filePath: tmp, flags: [.write, .create, .forceCreate],
-                                            attributes: attributes) { file in
-                        var cursor = 0
-                        while cursor < data.count {
-                            try Task.checkCancellation()
-                            let length = min(512 * 1024, data.count - cursor)
-                            let start = data.startIndex + cursor
-                            var buffer = ByteBufferAllocator().buffer(capacity: length)
-                            buffer.writeBytes(data[start..<(start + length)])
-                            try await file.write(buffer, at: UInt64(cursor))
-                            cursor += length
-                        }
-                    }
-                    try Task.checkCancellation()
-                    try await sftp.rename(at: tmp, to: path)
-                } catch {
-                    try? await sftp.remove(at: tmp)
-                    throw error
+            let sftp = try await subsystem(for: client)
+            transfer = sftp
+            try check(client)
+            await activity.mark()
+            var attributes = SFTPFileAttributes()
+            attributes.permissions = 0o600
+            let file = try await sftp.openFile(filePath: tmp, flags: [.write, .create, .forceCreate],
+                                              attributes: attributes)
+            // Remove only a file that we successfully created ourselves.
+            do {
+                let allocator = ByteBufferAllocator()
+                var cursor = 0
+                while cursor < data.count {
+                    try check(client)
+                    // Citadel sends 32,000-byte SFTP write packets. A bounded
+                    // batch avoids retaining a second copy of an entire upload.
+                    let length = min(128_000, data.count - cursor)
+                    let start = data.startIndex + cursor
+                    var buffer = allocator.buffer(capacity: length)
+                    buffer.writeBytes(data[start..<(start + length)])
+                    try await file.write(buffer, at: UInt64(cursor))
+                    cursor += length
+                    await activity.mark()
                 }
+                try await file.close()
+                try check(client)
+                try await sftp.rename(at: tmp, to: path)
+                try check(client)
+            } catch {
+                if sftp.isActive, file.isActive { try? await file.close() }
+                if sftp.isActive { try? await sftp.remove(at: tmp) }
+                throw error
             }
         } catch {
-            if Task.isCancelled { throw CancellationError() }
-            if !client.isConnected { throw SSHFailure.expired }
+            if let transfer, transfer === files, !transfer.isActive { clearTransfers() }
+            if Task.isCancelled || closed { throw CancellationError() }
+            if channel !== client || !client.isConnected { throw SSHFailure.expired }
             throw SSHFailure.upload
         }
     }
 
     func close() async {
-        generation &+= 1
+        guard !closed else { return }
+        closed = true
         opening?.cancel()
         opening = nil
-        let old = channel
-        channel = nil
-        try? await old?.close()
+        if let channel { disconnect(channel) }
+        else { clearTransfers() }
     }
 }

@@ -14,7 +14,10 @@ struct WebConsole: View {
     @State private var failure: String?
     @State private var isLoading = true
     @State private var external: URL?
+    @State private var recoveryPending = false
+    @State private var recoveredOnce = false
     @Environment(\.openURL) private var openURL
+    @Environment(\.scenePhase) private var phase
 
     private var route: ConsoleRoute? {
         ConsoleRoute(id: serverID, origin: origin, tab: destination)
@@ -56,8 +59,8 @@ struct WebConsole: View {
                         Button("重新连接", action: retry).buttonStyle(.bordered)
                     }
                 } else {
-                    ConsolePage(route: route, failure: $failure,
-                                loading: $isLoading, external: $external)
+                    ConsolePage(route: route, attempt: attempt, current: $attempt, failure: $failure,
+                                loading: $isLoading, external: $external, recoveryPending: $recoveryPending)
                         .id(route).id(attempt)
                         .privacySensitive()
                 }
@@ -74,6 +77,15 @@ struct WebConsole: View {
         .background(Color(red: 0.06, green: 0.075, blue: 0.165).ignoresSafeArea())
         .preferredColorScheme(.dark)
         .onChange(of: route) { _, _ in retry() }
+        .onChange(of: recoveryPending) { _, _ in recoverWhenVisible() }
+        .onChange(of: phase) { _, _ in recoverWhenVisible() }
+        .task(id: attempt) {
+            let token = attempt
+            do { try await Task.sleep(for: .seconds(50)) } catch { return }
+            guard token == attempt, isLoading, failure == nil, !recoveryPending else { return }
+            isLoading = false
+            failure = "控制台未完成加载，请确认网络后重新连接。"
+        }
         .alert("在系统浏览器中打开？", isPresented: Binding(
             get: { external != nil },
             set: { if !$0 { external = nil } }
@@ -85,11 +97,31 @@ struct WebConsole: View {
         }
     }
 
+    private func recoverWhenVisible() {
+        guard phase == .active, recoveryPending else { return }
+        recoveryPending = false
+        guard !recoveredOnce else {
+            isLoading = false
+            failure = "系统已释放网页进程。请关闭其他页面后重新连接。"
+            return
+        }
+        // Reload a new GET for the trusted landing page. Don't resubmit a form,
+        // refill the clipboard or repeat any user-initiated operation.
+        recoveredOnce = true
+        beginLoad()
+    }
+
     private func retry() {
+        recoveredOnce = false
+        recoveryPending = false
+        beginLoad()
+    }
+
+    private func beginLoad() {
+        attempt = UUID()
         external = nil
         failure = nil
         isLoading = true
-        attempt = UUID()
     }
 
     /// Called on profile removal, after dismissing all open consoles for this ID.
@@ -146,9 +178,12 @@ private struct ConsoleRoute: Hashable {
 @MainActor
 private struct ConsolePage: UIViewRepresentable {
     let route: ConsoleRoute
+    let attempt: UUID
+    @Binding var current: UUID
     @Binding var failure: String?
     @Binding var loading: Bool
     @Binding var external: URL?
+    @Binding var recoveryPending: Bool
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
@@ -165,7 +200,9 @@ private struct ConsolePage: UIViewRepresentable {
         view.scrollView.keyboardDismissMode = .interactive
         view.scrollView.contentInsetAdjustmentBehavior = .never
         view.allowsLinkPreview = false
-        view.load(URLRequest(url: route.url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 35))
+        var request = URLRequest(url: route.url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 35)
+        request.httpMethod = "GET"
+        context.coordinator.navigation = view.load(request)
         return view
     }
 
@@ -186,19 +223,29 @@ private struct ConsolePage: UIViewRepresentable {
     final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
         var page: ConsolePage
         var active = true
+        var navigation: WKNavigation?
+        private var current: Bool {
+            active && page.current == page.attempt && page.failure == nil && !page.recoveryPending
+        }
         private var routed = false
 
         init(_ page: ConsolePage) { self.page = page }
 
         private func fail(_ message: String) {
-            guard active, page.failure == nil else { return }
+            guard current else { return }
             page.failure = message
             page.loading = false
         }
 
+        func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+            guard current else { return }
+            self.navigation = navigation
+            routed = false
+        }
+
         func webView(_ webView: WKWebView,
                      decidePolicyFor action: WKNavigationAction) async -> WKNavigationActionPolicy {
-            guard active, let target = action.request.url else { return .cancel }
+            guard current, let target = action.request.url else { return .cancel }
             if action.targetFrame?.isMainFrame == true && page.route.allows(target) {
                 return .allow
             }
@@ -215,7 +262,7 @@ private struct ConsolePage: UIViewRepresentable {
 
         func webView(_ webView: WKWebView,
                      decidePolicyFor response: WKNavigationResponse) async -> WKNavigationResponsePolicy {
-            guard active, response.isForMainFrame else { return .cancel }
+            guard current, response.isForMainFrame else { return .cancel }
             guard page.route.allows(response.response.url),
                   let http = response.response as? HTTPURLResponse else {
                 fail("控制台跳转到了未授权的地址。")
@@ -235,7 +282,7 @@ private struct ConsolePage: UIViewRepresentable {
         }
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-            guard active, page.route.allows(webView.url) else { return }
+            guard current, self.navigation === navigation, page.route.allows(webView.url) else { return }
             page.loading = false
             guard !routed else { return }
             routed = true
@@ -263,7 +310,7 @@ private struct ConsolePage: UIViewRepresentable {
             webView.callAsyncJavaScript(script, arguments: ["entry": page.route.url.absoluteString,
                                                           "targetTab": page.route.tab],
                                         in: nil, in: .page) { [weak self] result in
-                guard let self, self.active else { return }
+                guard let self, self.current, self.navigation === navigation else { return }
                 guard case .success(let value) = result, value as? Bool == true else {
                     self.fail("页面加载不完整，请重新连接并检查网页版本。")
                     return
@@ -272,13 +319,20 @@ private struct ConsolePage: UIViewRepresentable {
         }
 
         func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!,
-                     withError error: Error) { handle(error) }
+                     withError error: Error) {
+            if navigation === self.navigation { handle(error) }
+        }
 
         func webView(_ webView: WKWebView, didFail navigation: WKNavigation!,
-                     withError error: Error) { handle(error) }
+                     withError error: Error) {
+            if navigation === self.navigation { handle(error) }
+        }
 
         func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
-            fail("系统释放了网页进程，请重新连接。")
+            guard current else { return }
+            page.external = nil
+            page.loading = true
+            page.recoveryPending = true
         }
 
         private func handle(_ error: Error) {

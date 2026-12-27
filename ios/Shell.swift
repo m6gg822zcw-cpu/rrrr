@@ -1,12 +1,31 @@
 import SwiftUI
 import LocalAuthentication
 import UserNotifications
-final class Alerts: NSObject, UIApplicationDelegate, UNUserNotificationCenterDelegate {
+@MainActor final class Alerts: NSObject, UIApplicationDelegate, UNUserNotificationCenterDelegate {
     func application(_ application:UIApplication,didFinishLaunchingWithOptions options:[UIApplication.LaunchOptionsKey:Any]? = nil) -> Bool {
         UNUserNotificationCenter.current().delegate=self
+        let bus=NotificationCenter.default
+        bus.addObserver(self,selector:#selector(cover(_:)),name:UIScene.willDeactivateNotification,object:nil)
+        bus.addObserver(self,selector:#selector(uncover(_:)),name:UIScene.didActivateNotification,object:nil)
         return true
     }
-    func userNotificationCenter(_ center:UNUserNotificationCenter,willPresent notification:UNNotification) async -> UNNotificationPresentationOptions { [.banner,.sound] }
+    private var veil: UIWindow?
+    @objc private func cover(_ n:Notification) {
+        guard let scene=n.object as? UIWindowScene, veil==nil else { return }
+        let shield=UIWindow(windowScene:scene)
+        let screen=UIViewController()
+        screen.view.backgroundColor=UIColor(red:0.045,green:0.055,blue:0.12,alpha:1)
+        shield.rootViewController=screen
+        shield.windowLevel = .alert + 1
+        shield.isHidden=false
+        veil=shield
+    }
+    @objc private func uncover(_ n:Notification) {
+        guard let scene=n.object as? UIWindowScene, veil?.windowScene === scene else { return }
+        veil?.isHidden=true
+        veil=nil
+    }
+    nonisolated func userNotificationCenter(_ center:UNUserNotificationCenter,willPresent notification:UNNotification) async -> UNNotificationPresentationOptions { [.banner,.sound] }
 }
 
 @main
@@ -23,6 +42,8 @@ struct Console:View {
     @Environment(\.accessibilityReduceMotion) private var reduce
     @State private var intro=true
     @State private var covered=false
+    @State private var visitedCodex=false
+    @State private var unlockOnReturn=false
     var body:some View {
         ZStack {
             Aurora()
@@ -30,8 +51,10 @@ struct Console:View {
                 ZStack {
                     if hub.tab==0 { Home() }
                     if hub.tab==4 { More() }
-                    Workbench().id(hub.selected).opacity(hub.tab==2 ? 1:0)
-                        .allowsHitTesting(hub.tab==2).accessibilityHidden(hub.tab != 2)
+                    if hub.tab==2 || visitedCodex {
+                        Workbench().id(hub.selected).opacity(hub.tab==2 ? 1:0)
+                            .allowsHitTesting(hub.tab==2 && !hub.locked).accessibilityHidden(hub.tab != 2 || hub.locked)
+                    }
                 }.frame(maxWidth:.infinity,maxHeight:.infinity)
                 BottomBar()
             }
@@ -59,10 +82,12 @@ struct Console:View {
             withAnimation(.easeOut(duration:0.25)) { intro=false }
             if hub.locked { await hub.unlock() }
         }
+        .onChange(of:hub.tab) { _,page in if page==2 { visitedCodex=true } }
+        .onChange(of:hub.selected) { _,_ in visitedCodex=false }
         .task(id:phase) {
             guard phase == .active else { return }
             while !Task.isCancelled {
-                if !hub.locked && (hub.tab != 2 || !hub.ready || hub.showDeploy || hub.job?.busy==true) {
+                if !hub.locked && ((hub.tab != 2 && hub.web==nil) || !hub.ready || hub.showDeploy || hub.job?.busy==true) {
                     await hub.refresh(full:hub.job?.busy != true)
                 }
                 try? await Task.sleep(for:.seconds(1))
@@ -70,12 +95,18 @@ struct Console:View {
         }
         .onChange(of:phase) { _,value in
             covered=value != .active
-            if value == .background && hub.lockOn && hub.active != nil {
-                hub.locked=true
-                hub.showList=false;hub.showEditor=false;hub.showDeploy=false;hub.web=nil
+            if value == .background {
+                unlockOnReturn=true
+                hub.enterBackground()
                 UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder),to:nil,from:nil,for:nil)
             }
-            if value == .active && hub.locked { Task { await hub.unlock() } }
+            if value == .active {
+                hub.enterForeground()
+                if unlockOnReturn {
+                    unlockOnReturn=false
+                    if hub.locked { Task { await hub.unlock() } }
+                }
+            }
         }
     }
 }
@@ -113,7 +144,7 @@ struct BottomBar:View {
 }
 struct Home:View {
     @EnvironmentObject var hub:Hub
-    @State private var navHeight:CGFloat=0
+
     var body:some View {
         GeometryReader { geo in
             let top=geo.safeAreaInsets.top
@@ -139,7 +170,7 @@ struct Home:View {
                                 }.accessibilityLabel("添加服务器或刷新状态")
                             }
                             Spacer()
-                            Text("Y U N D U    ✦    4 . 0").font(.system(size:11,weight:.semibold)).foregroundStyle(Color.cream)
+                            Text("Y U N D U    ✦    4 . 1").font(.system(size:11,weight:.semibold)).foregroundStyle(Color.cream)
                             Text("云渡").font(.system(size:47,weight:.semibold,design:.serif)).tracking(6).shadow(radius:12)
                             HStack(spacing:8) {
                                 Circle().fill(hub.active==nil ? Color.dusk:hub.issue != nil ? .orange:hub.ready ? .mint:.cream).frame(width:7,height:7)
@@ -193,6 +224,8 @@ struct Home:View {
         }
         if hub.health?.codex.isEmpty != false || hub.health?.site.isEmpty != false {
             Button { hub.showDeploy=true } label: { Label("一键部署",systemImage:"shippingbox") }.buttonStyle(Gilt())
+        } else if hub.health?.bridge != "4.1" {
+            Button { hub.showDeploy=true } label: { Label("更新 Codex 工作台至 4.1",systemImage:"arrow.down.circle") }.buttonStyle(Gilt())
         }
         VStack(alignment:.leading,spacing:6) {
             Kicker("常用操作").padding(.bottom,5)
@@ -207,7 +240,7 @@ struct Home:View {
         if let h=hub.health, !h.site.isEmpty {
             VStack(alignment:.leading,spacing:16) {
                 Kicker("服务状态")
-                ForEach(h.containers,id:\.name) { service in
+                ForEach(Array(h.containers.enumerated()),id:\.offset) { _, service in
                     HStack {
                         Text(service.name).font(.body.monospaced())
                         Spacer()
@@ -277,7 +310,7 @@ struct More:View {
                 }
                 Kicker("运行环境")
                 Text("建议使用 Ubuntu 22.04、24.04 或 Debian 12，需 systemd、Python 3.10 及以上、SSH、SFTP 和管理员权限。新站需提前在云防火墙放行 TCP 80 与 HTTPS 端口，默认 8443。请保留 SSH 登录端口。").font(.footnote).foregroundStyle(Color.dusk).lineSpacing(4)
-                Text("云渡 4.0.0   ·   网关 3.2.3").font(.caption).foregroundStyle(Color.cream)
+                Text("云渡 4.1.0   ·   网关 3.2.3").font(.caption).foregroundStyle(Color.cream)
             }.frame(maxWidth:740).padding(22)
         }
     }

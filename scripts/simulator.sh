@@ -15,8 +15,18 @@ xcodebuild -project YunDu.xcodeproj -scheme YunDu -configuration Debug -destinat
 }
 xcrun simctl bootstatus "$id" -b
 xcrun simctl install "$id" .build/Sim/Build/Products/Debug-iphonesimulator/YunDu.app
-xcrun simctl launch "$id" com.rfjiuguan.yundu.console
+bundle=com.rfjiuguan.yundu.console
+launch() { xcrun simctl launch "$id" "$bundle" | awk '{print $NF}'; }
+pid=$(launch)
+[[ "$pid" =~ ^[0-9]+$ ]]
 sleep 6
+for attempt in 1 2 3; do
+    xcrun simctl launch "$id" com.apple.Preferences
+    sleep 2
+    test "$(launch)" = "$pid"
+    sleep 2
+    echo "Foreground cycle $attempt completed with PID $pid"
+done
 mkdir -p out
-xcrun simctl io "$id" screenshot out/YunDu-4.0-iPhone.png
+xcrun simctl io "$id" screenshot out/YunDu-4.1-iPhone.png
 xcrun simctl terminate "$id" com.rfjiuguan.yundu.console

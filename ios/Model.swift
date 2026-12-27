@@ -25,11 +25,12 @@ struct Notice: LocalizedError {
     init(_ m: String) { message = m }
     var errorDescription: String? { message }
 }
-enum Vault {
-    static func query(_ id: UUID) -> [String:Any] {
+actor Vault {
+    static let shared = Vault()
+    private func query(_ id: UUID) -> [String:Any] {
         [kSecClass as String:kSecClassGenericPassword, kSecAttrService as String:(Bundle.main.bundleIdentifier ?? "YunDu") + ".servers",kSecAttrAccount as String:id.uuidString]
     }
-    static func save(_ id: UUID, _ item: VaultEntry) throws {
+    func save(_ id: UUID, _ item: VaultEntry) throws {
         var q = query(id)
         let fields: [String:Any] = [kSecValueData as String:try JSONEncoder().encode(item),
                                     kSecAttrAccessible as String:kSecAttrAccessibleWhenUnlockedThisDeviceOnly]
@@ -40,7 +41,7 @@ enum Vault {
         }
         guard status == errSecSuccess else { throw Notice("钥匙串写入失败。请检查应用签名及设备解锁状态。") }
     }
-    static func read(_ id: UUID) throws -> VaultEntry {
+    func read(_ id: UUID) throws -> VaultEntry {
         var q=query(id)
         q[kSecReturnData as String]=true
         var obj: CFTypeRef?
@@ -48,11 +49,12 @@ enum Vault {
         else { throw Notice("未读到登录凭据，请解锁手机或重新编辑服务器。") }
         return try JSONDecoder().decode(VaultEntry.self,from:b)
     }
-    static func remove(_ id: UUID) { SecItemDelete(query(id) as CFDictionary) }
+    func remove(_ id: UUID) { SecItemDelete(query(id) as CFDictionary) }
 }
 struct SystemReading: Decodable {
     struct Service: Decodable { let name, state: String }
     let site, origin, codex: String
+    let bridge: String?
     let cpu, memory, disk: Double
     let uptime, rx, tx, tlsDays: Int
     let backup: Bool
@@ -77,8 +79,14 @@ actor Channel {
         sudo=entry.sudo
         ssh=RemoteSSH(SSHConfig(host:server.host, port:server.port, user:server.user, secret:entry.secret, pin:server.pin, useKey:server.useKey))
     }
-    func close() async { await ssh.close() }
+    private var closed=false
+    func close() async { closed=true; await ssh.close() }
+    func ensureActive() throws {
+        try Task.checkCancellation()
+        if closed { throw CancellationError() }
+    }
     func asset(_ file:String) throws -> Data {
+        try ensureActive()
         guard let url=Bundle.main.url(forResource:file,withExtension:nil) else { throw Notice("安装资源缺失，请检查应用包。") }
         return try Data(contentsOf:url)
     }
@@ -113,24 +121,47 @@ actor Channel {
         try await sync("deploy.py.txt",to:"deploy.py")
         try await sync("agent.py.txt",to:"agent.py")
     }
+    private struct Envelope: Decodable {
+        let ok: Bool
+        let error: String?
+    }
     private func rpc(_ name: String,_ request:[String:Any]) async throws -> Data {
+        try ensureActive()
+        guard JSONSerialization.isValidJSONObject(request) else {
+            throw Notice("请求参数无效，请检查任务设置。")
+        }
         let id=UUID().uuidString
         let inbox=".yundu4/inbox/"+id+".json"
-        try await ssh.upload(JSONSerialization.data(withJSONObject:request),to:inbox)
+        let payload=try JSONSerialization.data(withJSONObject:request)
+        try await ssh.upload(payload,to:inbox)
         let answer: String
         do {
+            try ensureActive()
             answer=try await ssh.run("cd \"$HOME\" && /usr/bin/python3 -I .yundu4/\(name).py \(id)")
         } catch {
-            _ = try? await ssh.run("cd \"$HOME\" && rm -f \(inbox)")
+            // Never replay a mutation or reopen a retired host to clean up an inbox.
+            if !closed && !Task.isCancelled {
+                _ = try? await ssh.run("cd \"$HOME\" && rm -f \(inbox)")
+            }
             throw error
         }
-        guard let line=answer.split(separator:"\n").last, let data=String(line).data(using:.utf8),
-              let dict=(try? JSONSerialization.jsonObject(with:data)) as? [String:Any] else { throw Notice("服务器未返回有效结果，请刷新后核实任务状态。") }
-        guard dict["ok"] as? Bool == true else { throw Notice(dict["error"] as? String ?? "服务器未能完成操作。") }
+        try ensureActive()
+        let bytes=answer.utf8
+        let end=bytes.lastIndex(where: { $0 != 10 && $0 != 13 })
+        guard let end else { throw Notice("未收到服务器回复，请刷新后核实任务状态。") }
+        let start=bytes[..<end].lastIndex(of:10).map { bytes.index(after:$0) } ?? bytes.startIndex
+        let data=Data(bytes[start...end])
+        guard let flag=try? JSONDecoder().decode(Envelope.self,from:data) else {
+            throw Notice("服务器未返回有效结果，请刷新后核实任务状态。")
+        }
+        guard flag.ok else { throw Notice(flag.error ?? "服务器未能完成操作。") }
         return data
     }
+    func agentBytes(_ q: [String:Any]) async throws -> Data {
+        try await rpc("agent",q)
+    }
     func agent(_ q: [String:Any]) async throws -> [String:Any] {
-        let data=try await rpc("agent",q)
+        let data=try await agentBytes(q)
         return (try JSONSerialization.jsonObject(with:data) as? [String:Any]) ?? [:]
     }
     func putBlob(_ data: Data) async throws -> String {
@@ -177,7 +208,11 @@ struct WebTarget: Identifiable {
     @Published var lockOn=UserDefaults.standard.bool(forKey:"lock") {
         didSet { UserDefaults.standard.set(lockOn,forKey:"lock") }
     }
-    private var working=false
+    private var generation=UUID()
+    private var polling: UUID?
+    private var unlockContext: LAContext?
+    private var suspended=false
+    private var forceNext=false
     private var tick=Date.distantPast
     private var unlocking=false
     var active: Server? { servers.first(where:{$0.id==selected}) }
@@ -190,10 +225,29 @@ struct WebTarget: Identifiable {
         locked=lockOn && !servers.isEmpty
     }
     func unlock() async {
-        guard !unlocking else { return }
+        guard locked, !unlocking, !suspended else { return }
         unlocking=true
-        defer { unlocking=false }
-        if (try? await LAContext().evaluatePolicy(.deviceOwnerAuthentication,localizedReason:"访问云渡服务器")) == true { locked=false }
+        let context=LAContext()
+        unlockContext=context
+        defer {
+            if unlockContext === context { unlockContext=nil; unlocking=false }
+        }
+        let valid=(try? await context.evaluatePolicy(.deviceOwnerAuthentication,localizedReason:"访问云渡服务器")) == true
+        if valid && !suspended && unlockContext === context { locked=false }
+    }
+    func enterBackground() {
+        suspended=true
+        unlockContext?.invalidate()
+        unlockContext=nil; unlocking=false
+        polling=nil
+        if lockOn && active != nil {
+            locked=true
+            showList=false;showEditor=false;showDeploy=false;web=nil
+        }
+    }
+    func enterForeground() {
+        if suspended { tick = .distantPast }
+        suspended=false
     }
     func persist() {
         UserDefaults.standard.set(try? JSONEncoder().encode(servers),forKey:"nodes")
@@ -201,6 +255,7 @@ struct WebTarget: Identifiable {
     }
     func pick(_ s: Server?) {
         let previous=channel
+        generation=UUID();polling=nil;forceNext=false
         selected=s?.id; channel=nil; health=nil; job=nil; ready=false; busy=false; issue=nil
         tab=0; web=nil; tick = .distantPast; persist()
         Task { await previous?.close() }
@@ -208,11 +263,14 @@ struct WebTarget: Identifiable {
     func erase(_ s: Server) async {
         servers.removeAll(where:{$0.id==s.id})
         if selected==s.id { pick(servers.first) }
-        Vault.remove(s.id); persist()
+        persist(); await Vault.shared.remove(s.id)
         await WebConsole.clear(id:s.id)
     }
-    func save(_ s: Server, entry:VaultEntry, link:Channel) throws {
-        try Vault.save(s.id,entry)
+    func save(_ s: Server, entry:VaultEntry, link:Channel) async throws {
+        guard !locked && !suspended else { throw CancellationError() }
+        let revision=generation
+        try await Vault.shared.save(s.id,entry)
+        guard !locked && !suspended && revision==generation else { throw CancellationError() }
         if let i=servers.firstIndex(where:{$0.id==s.id}) { servers[i]=s }
         else { servers.append(s) }
         pick(s)
@@ -227,42 +285,55 @@ struct WebTarget: Identifiable {
         web=WebTarget(server:s,tab:n)
     }
     func refresh(full:Bool = true, force:Bool = false) async {
-        guard !locked, !busy, !working, let s=active else { return }
-        if !force && Date().timeIntervalSince(tick)<(job?.busy==true ? 2 : 16) { return }
-        let link: Channel
+        guard !suspended, !locked, !busy, let s=active else { return }
+        guard polling==nil else { if force { forceNext=true }; return }
+        if !force && !forceNext && Date().timeIntervalSince(tick)<(job?.busy==true ? 2 : 16) { return }
+        forceNext=false
+        let token=UUID()
+        polling=token
+        defer {
+            if polling == token {
+                polling=nil
+                if !Task.isCancelled && !forceNext { tick=Date() }
+            }
+        }
         do {
+            let link:Channel
             if let previous=channel { link=previous }
-            else { link=Channel(s,entry:try Vault.read(s.id)); channel=link }
-        } catch { issue=error.localizedDescription;tick=Date();return }
-        working=true
-        defer { working=false; if channel === link { tick=Date() } }
-        do {
+            else {
+                let entry=try await Vault.shared.read(s.id)
+                guard !Task.isCancelled, polling==token, !locked, !suspended else { return }
+                link=Channel(s,entry:entry)
+                channel=link
+            }
             if !ready {
                 try await link.prepare()
-                guard channel === link else { return }
+                guard !Task.isCancelled, polling==token else { return }
                 ready=true
             }
             let result=try await link.deploy(full ? "health" : "status")
-            guard channel === link, !busy else { return }
-            let finished=job?.busy==true && result.job?.busy==false
-            job=result.job
+            guard polling==token, !busy, !Task.isCancelled else { return }
+            let finished=job?.busy==true && result.job?.busy != true
+            if job?.id != result.job?.id || job?.state != result.job?.state || job?.progress != result.job?.progress || job?.logs != result.job?.logs {
+                job=result.job
+            }
             if let reading=result.health { health=reading }
-            issue=nil
+            if issue != nil { issue=nil }
             if finished && !full {
                 let final=try await link.deploy("health")
-                if channel === link { health=final.health }
+                if polling==token && !Task.isCancelled { health=final.health }
             }
         } catch is CancellationError { return }
-        catch { if channel === link && !Task.isCancelled { issue=error.localizedDescription } }
+        catch { if polling == token && !Task.isCancelled { issue=error.localizedDescription } }
     }
     func run(_ action:String,extra:[String:Any]) async {
-        guard !busy, job?.busy != true, let link=channel, ready else { return }
-        busy=true; issue=nil
+        guard !locked, !suspended, !busy, job?.busy != true, let link=channel, ready else { return }
+        polling=nil; busy=true; issue=nil
         defer { if channel === link { busy=false } }
         do {
             let r=try await link.deploy(action,extra:extra)
             guard channel === link else { return }
-            job=r.job; tick = .distantPast
+            forceNext=true; job=r.job; tick = .distantPast
         } catch { if channel === link { issue=error.localizedDescription } }
     }
 }

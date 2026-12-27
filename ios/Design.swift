@@ -50,13 +50,22 @@ struct Aurora: View {
         }.ignoresSafeArea()
     }
 }
+private enum ArtworkCache {
+    // Decode off the UI thread once per process, shared across redraws.
+    static let hero = Task.detached(priority: .userInitiated) { () -> UIImage? in
+        guard let file=Bundle.main.url(forResource:"hero",withExtension:"jpg"),
+              let bitmap=UIImage(contentsOfFile:file.path) else { return nil }
+        return bitmap.preparingForDisplay() ?? bitmap
+    }
+}
 struct Art: View {
+    @State private var cached: UIImage?
     let height:CGFloat
     var body:some View {
         GeometryReader { proxy in
             let width=proxy.size.width
             ZStack {
-                if let url=Bundle.main.url(forResource:"hero",withExtension:"jpg"),let bitmap=UIImage(contentsOfFile:url.path) {
+                if let bitmap=cached {
                     Image(uiImage:bitmap).resizable().scaledToFill()
                         .frame(width:width,height:height,alignment:.trailing).clipped()
                 }
@@ -64,13 +73,19 @@ struct Art: View {
                 LinearGradient(colors:[.ink.opacity(0.83),.ink.opacity(0.18),.clear],startPoint:.leading,endPoint:.trailing)
                 Stars().allowsHitTesting(false)
             }
-        }.frame(height:height).accessibilityHidden(true)
+        }.frame(height:height).accessibilityHidden(true).task {
+            let image=await ArtworkCache.hero.value
+            if !Task.isCancelled { cached=image }
+        }
     }
 }
 struct Stars:View {
+    @Environment(\.scenePhase) var phase
+    @State private var showing=true
+    @State private var conserve=ProcessInfo.processInfo.isLowPowerModeEnabled
     @Environment(\.accessibilityReduceMotion) var reduce
     var body: some View {
-        TimelineView(.animation(minimumInterval:1.0/22,paused:reduce)) { frame in
+        TimelineView(.animation(minimumInterval:1.0/20,paused:reduce || conserve || !showing || phase != .active)) { frame in
             Canvas { ctx,size in
                 let t=frame.date.timeIntervalSinceReferenceDate
                 for i in 0..<25 {
@@ -87,6 +102,10 @@ struct Stars:View {
                     ctx.fill(path,with:.color(.cream.opacity(0.20+r*0.19)))
                 }
             }
+        }
+        .onAppear { showing=true }.onDisappear { showing=false }
+        .onReceive(NotificationCenter.default.publisher(for: .NSProcessInfoPowerStateDidChange)) { _ in
+            conserve=ProcessInfo.processInfo.isLowPowerModeEnabled
         }
     }
 }
@@ -108,7 +127,7 @@ struct Intro:View {
                         .shadow(color:.cream.opacity(0.4),radius:17)
                 }.scaleEffect(appear ? 1:0.73)
                 Text("云 渡").font(.system(size:30,weight:.medium,design:.serif)).tracking(6)
-                Text("Y U N D U   /   4 . 0").font(.caption2).foregroundStyle(Color.cream)
+                Text("Y U N D U   /   4 . 1").font(.caption2).foregroundStyle(Color.cream)
             }.opacity(appear ? 1:0.3)
         }.onAppear { withAnimation(.easeOut(duration:reduce ? 0:0.85)) { appear=true } }
     }

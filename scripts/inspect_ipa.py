@@ -8,7 +8,11 @@ with zipfile.ZipFile(ipa) as z:
     assert all(n.startswith("Payload/") and ".." not in Path(n).parts for n in names)
     assert not any("_CodeSignature" in n or "embedded.mobileprovision" in n for n in names)
     p=plistlib.loads(z.read(prefix+"Info.plist"))
-    assert p["CFBundleShortVersionString"]=="4.0.0" and p["CFBundleExecutable"]=="YunDu"
+    assert p["CFBundleShortVersionString"]=="4.1.0" and p["CFBundleExecutable"]=="YunDu"
+    assert str(p["CFBundleVersion"])=="410" and p["MinimumOSVersion"]=="17.0"
+    assert p["DTPlatformName"]=="iphoneos" and set(p["UIDeviceFamily"])=={1,2}
+    assert p["CFBundleIdentifier"]=="com.rfjiuguan.yundu.console" and p["NSFaceIDUsageDescription"]
+    assert z.getinfo(prefix+"YunDu").external_attr>>16&0o111
     print(p["CFBundleIdentifier"], p["CFBundleShortVersionString"], "build",p["CFBundleVersion"],"iOS",p["MinimumOSVersion"])
     binary=z.read(prefix+"YunDu")
     magic,cpu,sub,kind,count=struct.unpack_from("<IIIII",binary)
@@ -25,9 +29,12 @@ with zipfile.ZipFile(ipa) as z:
         print(item,len(b),hashlib.sha256(b).hexdigest())
         if ".py." in item:
             compile(b,item,"exec")
+            assert b==Path("server",item[:-4]).read_bytes()
+        if item=="hero.jpg": assert b==Path("Resources",item).read_bytes()
     with tarfile.open(fileobj=io.BytesIO(b),mode="r:gz") as t:
         assert {"gateway.py","manage.py","web/index.html","web/moon.png","web/app.js","compose.yaml","web/moon.webp"}<=set(t.getnames())
         for f in t:
             assert f.isfile() and not (set(Path(f.name).parts)&{".env","private","state","..","tls","studio-data"})
+            assert t.extractfile(f).read()==Path("site",f.name).read_bytes()
         print(len(t.getnames()),"web and gateway resources verified")
 print("IPA SHA256",hashlib.sha256(ipa.read_bytes()).hexdigest())

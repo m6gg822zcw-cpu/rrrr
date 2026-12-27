@@ -16,7 +16,7 @@ jobs:
     env:
       LC_ALL: en_US.UTF-8
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           persist-credentials: false
       - name: Toolchain
@@ -26,17 +26,17 @@ jobs:
       - name: Compile and inspect unsigned iPhone application
         if: hashFiles('project.yml') != ''
         run: bash scripts/build.sh
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         if: failure() && hashFiles('.build/Payload/YunDu.app/YunDu') != ''
         with:
           name: unsigned-app-for-inspection
           path: .build/Payload/
           include-hidden-files: true
           retention-days: 1
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         if: hashFiles('out/*.ipa') != ''
         with:
-          name: YunDu-4-unsigned
+          name: YunDu-4.1-unsigned
           path: out/*
           if-no-files-found: error
           retention-days: 7
