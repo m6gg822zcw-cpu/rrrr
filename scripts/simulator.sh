@@ -16,7 +16,9 @@ app=.build/Sim/Build/Products/Debug-iphonesimulator/YunDu.app
 python3 - "$app" <<'CHECK'
 from pathlib import Path
 import sys
-assert any(b"YUNDU_RUN_NAVIGATION_CHECK" in p.read_bytes() for p in Path(sys.argv[1]).glob("YunDu*") if p.is_file())
+images=[p.read_bytes() for p in Path(sys.argv[1]).glob("YunDu*") if p.is_file()]
+for marker in (b"YUNDU_RUN_NAVIGATION_CHECK", b"YUNDU_GRANT_CHECK"):
+    assert any(marker in image for image in images), "Simulator check missing: "+marker.decode()
 CHECK
 xcrun simctl bootstatus "$id" -b
 xcrun simctl install "$id" .build/Sim/Build/Products/Debug-iphonesimulator/YunDu.app
@@ -33,7 +35,7 @@ for attempt in 1 2 3; do
     echo "Foreground cycle $attempt completed with PID $pid"
 done
 mkdir -p out
-xcrun simctl io "$id" screenshot out/YunDu-4.2-iPhone.png
+xcrun simctl io "$id" screenshot out/YunDu-4.2.1-iPhone.png
 xcrun simctl terminate "$id" com.rfjiuguan.yundu.console
 data=$(xcrun simctl get_app_container "$id" "$bundle" data)
 marker="$data/Documents/navigation-check"
@@ -53,4 +55,27 @@ if [[ "$result" != passed ]]; then
 fi
 test "$(launch)" = "$pid"
 echo 'Grant countdown, reset, token ID and 15 tab changes plus server editor open and close passed'
+xcrun simctl terminate "$id" "$bundle"
+
+# A separate process must report success after returning from risk confirmation.
+# Never reuse the navigation check's marker or accept a crash followed by relaunch.
+marker="$data/Documents/grant-check"
+rm -f "$marker"
+pid=$(SIMCTL_CHILD_YUNDU_GRANT_CHECK=1 xcrun simctl launch "$id" "$bundle" | awk '{print $NF}')
+[[ "$pid" =~ ^[0-9]+$ ]]
+echo "Grant confirmation PID $pid"
+for attempt in $(seq 1 70); do
+  result=$(cat "$marker" 2>/dev/null || true)
+  if [[ "$result" == passed ]]; then break; fi
+  if (( attempt % 10 == 0 )); then echo "Grant confirmation progress: $result"; fi
+  sleep 1
+done
+if [[ "$result" != passed ]]; then
+  xcrun simctl io "$id" screenshot out/GrantFailure.png || true
+  echo "Grant confirmation not complete: $result"
+  exit 1
+fi
+sleep 2
+test "$(launch)" = "$pid"
+echo "Grant confirmation completed with the original process still running"
 xcrun simctl terminate "$id" "$bundle"

@@ -9,21 +9,29 @@ import UserNotifications
         bus.addObserver(self,selector:#selector(uncover(_:)),name:UIScene.didActivateNotification,object:nil)
         return true
     }
-    private var veil: UIWindow?
+    // Mask the app's existing content without opening another window over
+    // authentication, or changing the key scene during willDeactivate.
+    private var veils: [UIView] = []
     @objc private func cover(_ n:Notification) {
-        guard let scene=n.object as? UIWindowScene, veil==nil else { return }
-        let shield=UIWindow(windowScene:scene)
-        let screen=UIViewController()
-        screen.view.backgroundColor=UIColor(red:0.045,green:0.055,blue:0.12,alpha:1)
-        shield.rootViewController=screen
-        shield.windowLevel = .alert + 1
-        shield.isHidden=false
-        veil=shield
+        guard let scene = n.object as? UIWindowScene, veils.isEmpty else { return }
+        for window in scene.windows where !window.isHidden && window.windowLevel == .normal &&
+            window.rootViewController != nil {
+            let shield = UIView(frame: window.bounds)
+            shield.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            shield.backgroundColor = UIColor(red: 0.045, green: 0.055, blue: 0.12, alpha: 1)
+            shield.isUserInteractionEnabled = false
+            shield.accessibilityElementsHidden = true
+            window.addSubview(shield)
+            veils.append(shield)
+        }
     }
     @objc private func uncover(_ n:Notification) {
-        guard let scene=n.object as? UIWindowScene, veil?.windowScene === scene else { return }
-        veil?.isHidden=true
-        veil=nil
+        guard let scene = n.object as? UIWindowScene else { return }
+        veils.removeAll { view in
+            guard view.window == nil || view.window?.windowScene === scene else { return false }
+            view.removeFromSuperview()
+            return true
+        }
     }
     nonisolated func userNotificationCenter(_ center:UNUserNotificationCenter,willPresent notification:UNNotification) async -> UNNotificationPresentationOptions { [.banner,.sound] }
 }
@@ -67,6 +75,9 @@ struct Console:View {
                     VStack(spacing:24) {
                         Image(systemName:"lock.shield").font(.largeTitle)
                         Button("解锁云渡") { Task { await hub.unlock() } }.buttonStyle(Gilt())
+                        if !DeviceIdentity.hasUsage {
+                            Text(DeviceIdentity.missingUsage).font(.caption).foregroundStyle(.orange)
+                        }
                     }.frame(maxWidth:250)
                 }
             }
@@ -85,6 +96,15 @@ struct Console:View {
             withAnimation(.easeOut(duration:0.25)) { intro=false }
             if hub.locked { await hub.unlock() }
             #if targetEnvironment(simulator) && YUNDU_NAVIGATION_TEST
+            if GrantFixture.enabled && hub.servers.isEmpty {
+                let server = GrantFixture.host
+                hub.servers = [server]
+                hub.selected = server.id
+                hub.channel = Channel(server, entry: VaultEntry())
+                hub.ready = true
+                hub.tab = 2
+                GrantFixture.mark("connected-offline")
+            }
             if ProcessInfo.processInfo.environment["YUNDU_RUN_NAVIGATION_CHECK"] == "1" && hub.servers.isEmpty {
                 await checkEmptyNavigation()
             }
@@ -350,10 +370,10 @@ struct More:View {
                     Toggle(isOn:Binding(get:{hub.lockOn},set:{ value in
                         guard !hub.locked else { return }
                         if value {
-                            if LAContext().canEvaluatePolicy(.deviceOwnerAuthentication,error:nil) { hub.lockOn=true } else { lockError=true }
+                            if DeviceIdentity.canUnlock() { hub.lockOn=true } else { lockError=true }
                         } else { hub.lockOn=false }
                     })) { Label("返回时验证身份",systemImage:"faceid") }
-                    if lockError { Text("请先给设备设置锁屏密码。").font(.caption) }
+                    if lockError { Text(DeviceIdentity.hasUsage ? "请先给设备设置锁屏密码。" : DeviceIdentity.missingUsage).font(.caption) }
                     Kicker("云渡管理").padding(.top,5)
                     VStack(spacing:2) {
                         LineItem(icon:"safari",title:"完整网页") { hub.open(0) }
@@ -373,7 +393,7 @@ struct More:View {
                 }
                 Kicker("运行环境")
                 Text("建议使用 Ubuntu 22.04、24.04 或 Debian 12，需 systemd、Python 3.10 及以上、SSH、SFTP 和管理员权限。新站需提前在云防火墙放行 TCP 80 与 HTTPS 端口，默认 8443。请保留 SSH 登录端口。").font(.footnote).foregroundStyle(Color.dusk).lineSpacing(4)
-                Text("云渡 4.2.0   ·   内置网关 3.2.4").font(.caption).foregroundStyle(Color.cream)
+                Text("云渡 4.2.1   ·   内置网关 3.2.4").font(.caption).foregroundStyle(Color.cream)
             }.frame(maxWidth:740).padding(22)
         }
     }

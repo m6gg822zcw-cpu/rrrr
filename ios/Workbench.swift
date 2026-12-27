@@ -256,6 +256,13 @@ struct Workbench: View {
         .frame(maxWidth: 820, maxHeight: .infinity)
         .tint(Color.cream)
         .privacySensitive()
+        #if targetEnvironment(simulator) && YUNDU_NAVIGATION_TEST
+        .task {
+            if GrantFixture.enabled && hub.active == GrantFixture.host {
+                await checkGrantFlow()
+            }
+        }
+        #endif
         .task(id: monitorKey) {
             guard listening else { return }
             if visible && !loadedDefaults {
@@ -696,8 +703,22 @@ struct Workbench: View {
         }
     }
 
-    private func sheet(_ item: StudioPanel) -> some View {
-        NavigationStack {
+    @ViewBuilder private func panelContent(_ item: StudioPanel) -> some View {
+        if item == .settings, let pending = review {
+            if pending.verifying {
+                VStack(spacing: 18) {
+                    ProgressView().controlSize(.large)
+                    Text("正在验证长期授权…").font(.headline).foregroundStyle(Color.cream)
+                    Text(pending.server.host).font(.footnote.monospaced()).foregroundStyle(Color.dusk)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .onAppear { confirmLong(pending) }
+            } else {
+                GrantRiskPage(review: pending, busy: busy, confirm: { beginVerification(pending) },
+                              cancel: { if !busy { review = nil } })
+                    .id(pending.id)
+            }
+        } else {
             VStack(spacing: 0) {
                 if !errorText.isEmpty { warning }
                 if item == .archive, let selected {
@@ -715,24 +736,29 @@ struct Workbench: View {
                     .scrollContentBackground(.hidden)
                 }
             }
+        }
+    }
+
+    private func sheet(_ item: StudioPanel) -> some View {
+        NavigationStack {
+            panelContent(item)
             .background(Color.ink.ignoresSafeArea())
-            .navigationTitle(panelTitle(item))
+            .navigationTitle(review == nil ? panelTitle(item) : "风险确认")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("完成") {
-                        if item == .settings {
-                            guard validateSelection() else { return }
-                            if rememberSelection { saveDefaults() }
-                        }
-                        panel = nil
-                    }.disabled(busy && item == .settings)
+                if review == nil {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("完成") {
+                            if item == .settings {
+                                guard validateSelection() else { return }
+                                if rememberSelection { saveDefaults() }
+                            }
+                            panel = nil
+                        }.disabled(busy && item == .settings)
+                    }
                 }
             }
-            .sheet(item: $review) { pending in
-                GrantRiskPage(review: pending, busy: busy, confirm: { confirmLong(pending) }, cancel: { review = nil })
-                    .id(pending.id)
-            }
+
             .alert("撤销长期完全访问？", isPresented: Binding(get: { revokeID != nil },
                     set: { if !$0 { revokeID = nil } }), presenting: revokeID) { id in
                 Button("撤销并停止相关任务", role: .destructive) { revokeLong(id) }
@@ -746,6 +772,7 @@ struct Workbench: View {
             } message: { Text("长期授权将失效。任务历史和工作副本会保留。") }
         }
         .tint(Color.cream).preferredColorScheme(.dark)
+        .interactiveDismissDisabled(review != nil || (busy && item == .settings))
         .presentationDetents([.large])
     }
 
@@ -964,32 +991,74 @@ struct Workbench: View {
         }
     }
 
+    /// Use the same foreground and lifetime checks for timed and long grants.
+    private func verifyIdentity(_ reason: String, link: Channel, epoch: Int) async throws {
+        guard DeviceIdentity.hasUsage else { throw StudioError(DeviceIdentity.missingUsage) }
+        guard biometric == nil, allowed, scene == .active, hub.channel === link, epoch == revision else {
+            throw CancellationError()
+        }
+        let context = LAContext()
+        context.localizedFallbackTitle = ""
+        biometric = context
+        defer {
+            if biometric === context {
+                biometric = nil
+                context.invalidate()
+            }
+        }
+        var why: NSError?
+        let available = context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &why)
+        let passed: Bool
+        #if targetEnvironment(simulator) && YUNDU_NAVIGATION_TEST
+        if GrantFixture.enabled && hub.active == GrantFixture.host && link.server == GrantFixture.host {
+            passed = await GrantFixture.shared.simulateVerification()
+        } else {
+            guard available else { throw StudioError(DeviceIdentity.availabilityMessage(why)) }
+            passed = await DeviceIdentity.evaluate(context, reason: reason, policy: .deviceOwnerAuthenticationWithBiometrics)
+        }
+        #else
+        guard available else { throw StudioError(DeviceIdentity.availabilityMessage(why)) }
+        passed = await DeviceIdentity.evaluate(context, reason: reason, policy: .deviceOwnerAuthenticationWithBiometrics)
+        #endif
+        // The result, including a cancellation, can precede didBecomeActive.
+        // Never swap the settings content or send a command during this handoff.
+        for _ in 0..<60 {
+            guard biometric === context, revision == epoch, hub.channel === link else { throw CancellationError() }
+            if scene == .active && allowed { break }
+            try await Task.sleep(for: .milliseconds(80))
+        }
+        guard biometric === context, revision == epoch, hub.channel === link, scene == .active, allowed else {
+            throw StudioError("验证中断，未提交授权或指令。请回到前台重试。")
+        }
+        guard passed else { throw StudioError("已取消或未通过身份验证，未提交授权或指令。") }
+    }
+
+    private func beginVerification(_ pending: GrantReview) {
+        guard !busy, review?.id == pending.id, review?.verifying == false, allowed,
+              panel == .settings, requestFull, remoteGrant.isEmpty, account?.supportsLong == true,
+              pending.server == hub.active, pending.selection == selected else { return }
+        var next = pending
+        next.verifying = true
+        review = next
+    }
+
     private func confirmLong(_ pending: GrantReview) {
-        guard review?.id == pending.id, allowed, panel == .settings, requestFull,
-              remoteGrant.isEmpty, account?.supportsLong == true, pending.server == hub.active,
-              pending.selection == selected else { review = nil; return }
+        guard !busy, review?.id == pending.id, pending.verifying else { return }
+        guard allowed, panel == .settings, requestFull, remoteGrant.isEmpty, account?.supportsLong == true,
+              pending.server == hub.active, pending.selection == selected else { review = nil; return }
         perform { link in
             let epoch = revision
-            defer { review = nil }
-            let context = LAContext()
-            context.localizedFallbackTitle = ""
-            context.touchIDAuthenticationAllowableReuseDuration = 0
-            biometric = context
-            defer {
-                context.invalidate()
-                if biometric === context { biometric = nil }
+            defer { if review?.id == pending.id { review = nil } }
+            // The countdown view has left the hierarchy. Wait a frame before
+            // asking iOS to display its own prompt, with no modal transition.
+            try await Task.sleep(for: .milliseconds(100))
+            guard epoch == revision, review?.id == pending.id, selected == pending.selection,
+                  hub.active == pending.server, panel == .settings, requestFull else {
+                throw CancellationError()
             }
-            guard context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: nil) else {
-                throw StudioError("请先启用面容 ID 或触控 ID。未开启长期授权。")
-            }
-            let passed = (try? await context.evaluatePolicy(.deviceOwnerAuthenticationWithBiometrics,
-                localizedReason: "为 \(pending.server.host) 上的 Codex 开启长期完全访问")) == true
-            guard passed else { throw StudioError("未通过身份验证，未开启长期授权。") }
-            for _ in 0..<25 {
-                if allowed || biometric !== context { break }
-                try await Task.sleep(for: .milliseconds(80))
-            }
-            guard allowed, biometric === context, epoch == revision, review?.id == pending.id,
+            try await verifyIdentity("为 \(pending.server.host) 上的 Codex 开启长期完全访问",
+                                     link: link, epoch: epoch)
+            guard allowed, epoch == revision, review?.id == pending.id,
                   selected == pending.selection, panel == .settings, requestFull,
                   hub.active == pending.server, hub.channel === link, remoteGrant.isEmpty else {
                 throw CancellationError()
@@ -998,7 +1067,7 @@ struct Workbench: View {
             let id = GrantToken.identifier(token)
             // Save before sending, so a lost response can be reconciled on refresh.
             try await Vault.shared.saveGrant(token, for: pending.server)
-            guard allowed, biometric === context, epoch == revision, review?.id == pending.id,
+            guard allowed, epoch == revision, review?.id == pending.id,
                   hub.active == pending.server, hub.channel === link, panel == .settings else {
                 throw CancellationError()
             }
@@ -1013,6 +1082,7 @@ struct Workbench: View {
             minutes = 0
         }
     }
+
 
     private func revokeLong(_ id: String) {
         guard !id.isEmpty, remoteGrant == id, allowed, let server = hub.active else { return }
@@ -1308,30 +1378,11 @@ struct Workbench: View {
     private func verifyFullAccess(_ link: Channel, _ task: Job, steering: Bool) async throws {
         guard task.mode == "full", account?.supportsFull == true, hub.channel === link, allowed,
               selected == task.id, let server = hub.active else { throw CancellationError() }
-        let context = LAContext()
-        context.localizedFallbackTitle = ""
-        context.touchIDAuthenticationAllowableReuseDuration = 0
-        var why: NSError?
-        guard context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &why) else {
-            throw StudioError("完全访问需要面容 ID 或触控 ID。请检查设备生物识别设置并解锁后重试。")
-        }
         let epoch = revision
-        biometric = context
-        defer {
-            context.invalidate()
-            if biometric === context { biometric = nil }
-        }
         let reason = steering ? "向 \(server.host) 的完全访问任务追加本次指令" :
             "授权 \(server.host) 上的 Codex 完全访问 \(task.minutes ?? 5) 分钟"
-        let passed = (try? await context.evaluatePolicy(.deviceOwnerAuthenticationWithBiometrics,
-                                                       localizedReason: reason)) == true
-        guard passed else { throw StudioError("未通过身份验证，未提交授权或指令。") }
-        // iOS can finish LocalAuthentication slightly before the scene is active.
-        for _ in 0..<20 {
-            if allowed || biometric !== context { break }
-            try await Task.sleep(for: .milliseconds(80))
-        }
-        guard biometric === context, allowed, hub.active?.id == server.id, hub.channel === link,
+        try await verifyIdentity(reason, link: link, epoch: epoch)
+        guard allowed, hub.active?.id == server.id, hub.channel === link,
               epoch == revision, account?.supportsFull == true, selected == task.id,
               job?.mode == "full", job?.state == (steering ? "running" : "approval"),
               job?.nonce == task.nonce, steering || task.nonce?.isEmpty == false else {
@@ -1542,3 +1593,63 @@ private struct StudioLine: View, Equatable {
     }
 }
 
+
+#if targetEnvironment(simulator) && YUNDU_NAVIGATION_TEST
+// The risk view invokes the actual submit action both early and twice after
+// the deadline. Only the test server and the biometric result are simulated.
+private extension Workbench {
+    func checkGrantFlow() async {
+        let server = GrantFixture.host
+        func waitFor(_ stage: String, _ check: @MainActor () -> Bool) async throws {
+            GrantFixture.mark(stage)
+            for _ in 0..<120 {
+                if check() { return }
+                try await Task.sleep(for: .milliseconds(100))
+            }
+            throw StudioError(stage)
+        }
+        do {
+            guard DeviceIdentity.hasUsage, !DeviceIdentity.validUsage(nil),
+                  !DeviceIdentity.validUsage("   ") else { GrantFixture.mark("usage-failed"); return }
+            try await waitFor("waiting-for-account") { allowed && account?.supportsLong == true && !busy }
+            panel = .settings
+            mode = "full"
+            try await Task.sleep(for: .seconds(1))
+            for attempt in 1...2 {
+                prepareLong()
+                try await waitFor("prepare-\(attempt)") { review != nil }
+                try await waitFor("confirm-\(attempt)") { review == nil && !busy }
+                guard panel == .settings, biometric == nil, await GrantFixture.shared.correct(attempt) else {
+                    GrantFixture.mark("invalid-callback-\(attempt)"); return
+                }
+                if attempt == 1 {
+                    guard !ownsGrant && !problem.isEmpty && minutes == 5 else {
+                        GrantFixture.mark("cancel-failed"); return
+                    }
+                    try await Task.sleep(for: .milliseconds(400))
+                }
+            }
+            guard ownsGrant && minutes == 0, !remoteGrant.isEmpty, problem.isEmpty else {
+                GrantFixture.mark("grant-state-failed"); return
+            }
+            let id = remoteGrant
+            guard let token = await Vault.shared.grant(for: server, matching: id),
+                  GrantToken.identifier(token) == id else { GrantFixture.mark("keychain-failed"); return }
+            panel = nil
+            try await Task.sleep(for: .seconds(1))
+            panel = .account
+            try await Task.sleep(for: .milliseconds(700))
+            revokeLong(id)
+            try await waitFor("revoke") { !busy && remoteGrant.isEmpty }
+            guard await GrantFixture.shared.correct(3),
+                  await Vault.shared.grant(for: server, matching: id) == nil,
+                  !ownsGrant, minutes == 5, mode == "read" else { GrantFixture.mark("revoke-failed"); return }
+            panel = nil
+            try await Task.sleep(for: .milliseconds(600))
+            GrantFixture.mark("passed")
+        } catch {
+            GrantFixture.mark("failed-" + error.localizedDescription)
+        }
+    }
+}
+#endif

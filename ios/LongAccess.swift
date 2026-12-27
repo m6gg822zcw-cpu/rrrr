@@ -73,6 +73,7 @@ struct GrantReview: Identifiable {
     let nonce: String
     let server: Server
     let selection: String?
+    var verifying = false
 }
 
 // Use elapsed foreground time, never the user-adjustable date. Losing the
@@ -98,53 +99,51 @@ struct GrantRiskPage: View {
     @State private var timer = GrantCountdown()
     @State private var remaining = 5
 
+    @State private var submitted = false
+
+    private func submit() {
+        guard !submitted, scene == .active, !busy, remaining == 0, timer.remaining() == 0 else { return }
+        submitted = true
+        confirm()
+    }
+
     var body: some View {
-        NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
-                    Label("长期完全访问", systemImage: "exclamationmark.shield.fill")
-                        .font(.title2.bold()).foregroundStyle(Color.orange)
-                    Text(review.server.name + " · " + review.server.host)
-                        .font(.footnote.monospaced()).foregroundStyle(Color.cream).lineLimit(3)
-                    risk("infinity", "持续有效，直到撤销",
-                         "本机选择长期完全访问后，发送、续接和追加指令不再逐次验证身份。锁屏、关闭 App 或重启服务都不会自动撤销。")
-                    risk("folder.badge.gearshape", "可以修改文件和联网",
-                         "Codex 可读写工作台用户有权访问的文件，可能接触授权凭据。错误指令或不可信附件可能导致数据丢失、泄露或产生费用。")
-                    risk("lock.shield", "仅向受信任的设备授权",
-                         "其他人拿到已解锁的手机也可能执行指令。此授权不包含 root、sudo 和 Docker 管理权限。")
-                    risk("hand.raised", "随时可以撤销",
-                         "在「Codex → 授权与通知」撤销，使用该授权的任务会停止，已完成的文件修改无法自动恢复。")
-                }.padding(22).frame(maxWidth: 580, alignment: .leading)
-            }
-            .safeAreaInset(edge: .bottom) {
-                VStack(spacing: 12) {
-                    Button {
-                        guard scene == .active, !busy, remaining == 0, timer.remaining() == 0 else { return }
-                        confirm()
-                    } label: {
-                        HStack {
-                            if busy { ProgressView().tint(Color.ink) }
-                            Text(busy ? "正在验证授权…" : remaining > 0 ? "请阅读风险 · \(remaining) 秒" : "确认风险并验证身份")
-                                .font(.headline.monospacedDigit())
-                        }.frame(maxWidth: .infinity, minHeight: 50)
-                        .background(Color.cream, in: RoundedRectangle(cornerRadius: 15))
-                        .foregroundStyle(Color.ink)
-                    }
-                    .disabled(busy || remaining > 0 || scene != .active)
-                    .opacity(remaining > 0 || busy ? 0.55 : 1)
-                    .accessibilityIdentifier("workbench.long.confirm")
-                    Button("取消，保持原设置", action: cancel)
-                        .frame(minHeight: 40).disabled(busy).foregroundStyle(Color.dusk)
-                }.padding(.horizontal, 22).padding(.top, 14).padding(.bottom, 4)
-                    .background(.ultraThinMaterial)
-            }
-            .background(Color.ink.ignoresSafeArea())
-            .navigationTitle("风险确认").navigationBarTitleDisplayMode(.inline)
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                Label("长期完全访问", systemImage: "exclamationmark.shield.fill")
+                    .font(.title2.bold()).foregroundStyle(Color.orange)
+                Text(review.server.name == review.server.host || review.server.name.isEmpty ? review.server.host : review.server.name + " · " + review.server.host)
+                    .font(.footnote.monospaced()).foregroundStyle(Color.cream).lineLimit(3)
+                risk("infinity", "持续有效，直到撤销",
+                     "本机选择长期完全访问后，发送、续接和追加指令不再逐次验证身份。锁屏、关闭 App 或重启服务都不会自动撤销。")
+                risk("folder.badge.gearshape", "可以修改文件和联网",
+                     "Codex 可读写工作台用户有权访问的文件，可能接触授权凭据。错误指令或不可信附件可能导致数据丢失、泄露或产生费用。")
+                risk("lock.shield", "仅向受信任的设备授权",
+                     "其他人拿到已解锁的手机也可能执行指令。此授权不包含 root、sudo 和 Docker 管理权限。")
+                risk("hand.raised", "随时可以撤销",
+                     "在「Codex → 授权与通知」撤销，使用该授权的任务会停止，已完成的文件修改无法自动恢复。")
+            }.padding(22).frame(maxWidth: 580, alignment: .leading)
         }
-        .interactiveDismissDisabled(busy)
-        .preferredColorScheme(.dark)
-        .privacySensitive()
-        .overlay { if scene != .active { Color.ink.ignoresSafeArea() } }
+        .safeAreaInset(edge: .bottom) {
+            VStack(spacing: 12) {
+                Button(action: submit) {
+                    HStack {
+                        if busy { ProgressView().tint(Color.ink) }
+                        Text(busy ? "正在验证授权…" : remaining > 0 ? "请阅读风险 · \(remaining) 秒" : "确认风险并验证身份")
+                            .font(.headline.monospacedDigit())
+                    }.frame(maxWidth: .infinity, minHeight: 50)
+                    .background(Color.cream, in: RoundedRectangle(cornerRadius: 15))
+                    .foregroundStyle(Color.ink)
+                }
+                .disabled(submitted || busy || remaining > 0 || scene != .active)
+                .opacity(remaining > 0 || busy ? 0.55 : 1)
+                .accessibilityIdentifier("workbench.long.confirm")
+                Button("取消，保持原设置", action: cancel)
+                    .frame(minHeight: 40).disabled(busy).foregroundStyle(Color.dusk)
+            }.padding(.horizontal, 22).padding(.top, 14).padding(.bottom, 4)
+                .background(.ultraThinMaterial)
+        }
+        .background(Color.ink.ignoresSafeArea())
         .onChange(of: scene) { _, next in
             guard next != .active else { return }
             timer.restart(at: nil)
@@ -154,11 +153,23 @@ struct GrantRiskPage: View {
             guard scene == .active else { return }
             timer.restart(at: .now)
             remaining = 5
+            #if targetEnvironment(simulator) && YUNDU_NAVIGATION_TEST
+            if GrantFixture.enabled && review.server == GrantFixture.host {
+                submit()
+                if submitted { GrantFixture.mark("too-early"); return }
+            }
+            #endif
             while !Task.isCancelled && remaining > 0 {
                 do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
                 guard scene == .active && !Task.isCancelled else { return }
                 remaining = timer.remaining()
             }
+            #if targetEnvironment(simulator) && YUNDU_NAVIGATION_TEST
+            if GrantFixture.enabled && review.server == GrantFixture.host && !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(200))
+                if !Task.isCancelled { submit(); submit() }
+            }
+            #endif
         }
     }
 

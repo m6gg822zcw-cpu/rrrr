@@ -166,7 +166,12 @@ actor Channel {
         return data
     }
     func agentBytes(_ q: [String:Any]) async throws -> Data {
-        try await rpc("agent",q)
+        #if targetEnvironment(simulator) && YUNDU_NAVIGATION_TEST
+        if GrantFixture.enabled && server == GrantFixture.host {
+            return try await GrantFixture.shared.answer(q)
+        }
+        #endif
+        return try await rpc("agent",q)
     }
     func agent(_ q: [String:Any]) async throws -> [String:Any] {
         let data=try await agentBytes(q)
@@ -233,14 +238,14 @@ struct WebTarget: Identifiable {
         locked=lockOn && !servers.isEmpty
     }
     func unlock() async {
-        guard locked, !unlocking, !suspended else { return }
+        guard DeviceIdentity.hasUsage, locked, !unlocking, !suspended else { return }
         unlocking=true
         let context=LAContext()
         unlockContext=context
         defer {
             if unlockContext === context { unlockContext=nil; unlocking=false }
         }
-        let valid=(try? await context.evaluatePolicy(.deviceOwnerAuthentication,localizedReason:"访问云渡服务器")) == true
+        let valid = await DeviceIdentity.evaluate(context, reason: "访问云渡服务器", policy: .deviceOwnerAuthentication)
         if valid && !suspended && unlockContext === context { locked=false }
     }
     func enterBackground() {

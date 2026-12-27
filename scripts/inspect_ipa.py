@@ -8,13 +8,17 @@ with zipfile.ZipFile(ipa) as z:
     assert all(n.startswith("Payload/") and ".." not in Path(n).parts for n in names)
     assert not any("_CodeSignature" in n or "embedded.mobileprovision" in n for n in names)
     p=plistlib.loads(z.read(prefix+"Info.plist"))
-    assert p["CFBundleShortVersionString"]=="4.2.0" and p["CFBundleExecutable"]=="YunDu"
-    assert str(p["CFBundleVersion"])=="420" and p["MinimumOSVersion"]=="17.0"
+    assert p["CFBundleShortVersionString"]=="4.2.1" and p["CFBundleExecutable"]=="YunDu"
+    assert str(p["CFBundleVersion"])=="421" and p["MinimumOSVersion"]=="17.0"
     assert p["DTPlatformName"]=="iphoneos" and set(p["UIDeviceFamily"])=={1,2}
-    assert p["CFBundleIdentifier"]=="com.rfjiuguan.yundu.console" and p["NSFaceIDUsageDescription"]
+    assert p["CFBundleIdentifier"]=="com.rfjiuguan.yundu.console"
+    assert isinstance(p.get("NSFaceIDUsageDescription"), str) and p["NSFaceIDUsageDescription"].strip()
     assert z.getinfo(prefix+"YunDu").external_attr>>16&0o111
     print(p["CFBundleIdentifier"], p["CFBundleShortVersionString"], "build",p["CFBundleVersion"],"iOS",p["MinimumOSVersion"])
     binary=z.read(prefix+"YunDu")
+    for marker in (b"YUNDU_GRANT_CHECK", b"YUNDU_RUN_NAVIGATION_CHECK"):
+        assert marker not in binary, "Simulator-only check in production binary"
+    print("Face ID usage description present and simulator markers absent")
     magic,cpu,sub,kind,count=struct.unpack_from("<IIIII",binary)
     assert magic==0xfeedfacf and cpu==0x100000c and kind==2
     pos=32
