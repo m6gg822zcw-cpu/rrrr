@@ -30,3 +30,14 @@ done
 mkdir -p out
 xcrun simctl io "$id" screenshot out/YunDu-4.1-iPhone.png
 xcrun simctl terminate "$id" com.rfjiuguan.yundu.console
+data=$(xcrun simctl get_app_container "$id" "$bundle" data)
+marker="$data/Library/Caches/navigation-check"
+rm -f "$marker"
+xcrun simctl launch "$id" "$bundle" --check-empty-navigation
+for attempt in $(seq 1 40); do
+  if [[ -f "$marker" ]]; then break; fi
+  sleep 1
+done
+grep -qx passed "$marker"
+echo '15 tab changes plus server editor open and close passed'
+xcrun simctl terminate "$id" "$bundle"

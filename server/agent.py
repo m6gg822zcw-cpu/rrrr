@@ -365,8 +365,16 @@ class RPC:
                 with contextlib.suppress(ProcessLookupError):
                     os.killpg(self.proc.pid, signal.SIGKILL)
                 await self.proc.wait()
+        # A wrapper can exit before its namespace has closed the child pipes.
+        # Let EOF propagate before releasing the RPC and the underlying event loop.
+        if self.proc is not None and self.proc.stdin:
+            self.proc.stdin.close()
+            with contextlib.suppress(ConnectionError, OSError, asyncio.TimeoutError):
+                await asyncio.wait_for(self.proc.stdin.wait_closed(), 1)
         if self.reader:
-            self.reader.cancel()
+            _, pending = await asyncio.wait([self.reader], timeout=1)
+            if pending:
+                self.reader.cancel()
             await asyncio.gather(self.reader, return_exceptions=True)
 
 
@@ -441,6 +449,8 @@ class Store:
         if not history:
             require(type(after) is int and 0 <= after <= 2**63-1)
             require(type(tail) is bool and (not tail or after == 0))
+            # A pending approval must never start partway through a prompt.
+            tail = tail and row["state"] != "approval"
             order = "DESC" if tail else "ASC"
             rows = self.db.execute("SELECT seq,kind,text FROM event WHERE task=? AND seq>? "
                                    f"ORDER BY seq {order} LIMIT 121", (tid,after)).fetchall()

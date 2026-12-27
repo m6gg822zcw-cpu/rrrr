@@ -562,6 +562,17 @@ class WorkbenchTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(result["nonce"])
         self.assertNotIn("approval",result)
 
+    async def test_reopened_approval_starts_at_first_character(self):
+        text = "先检查" + "中" * 63994 + "再汇报"
+        task = await self.send("start",mode="full",prompt=text,minutes=5)
+        first = await self.send("poll",id=task["id"],tail=True)
+        self.assertFalse(first["tailTruncated"])
+        self.assertTrue(first["more"])
+        self.assertEqual(first["events"][0]["seq"], task["events"][0]["seq"])
+        rest = await self.send("poll",id=task["id"],after=first["events"][-1]["seq"])
+        self.assertFalse(rest["more"])
+        self.assertEqual("".join(r["text"] for r in first["events"]+rest["events"]), text)
+
     async def test_long_prompt_visible_before_approval(self):
         text = "查看当前项目。"*8000
         task = await self.send("start",mode="deploy",prompt=text)

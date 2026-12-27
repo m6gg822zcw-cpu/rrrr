@@ -200,6 +200,7 @@ struct Workbench: View {
     @State private var minutes = 5
     @State private var drafts: [String: Draft] = [:]
     @State private var loadedDefaults = false
+    @State private var refreshHistory = false
     @State private var rememberSelection = true
     @State private var biometric: LAContext?
     @State private var historyFilter = false
@@ -592,7 +593,7 @@ struct Workbench: View {
                 Spacer()
                 Button(full ? "验证身份并授权" : "同意准备变更") { control(task, "approve", allow: true) }
                     .buttonStyle(.borderedProminent).foregroundStyle(Color.ink)
-                    .disabled(!drained || (full && account?.supportsFull != true))
+                    .disabled(!drained || journal.clipped || journal.cursor == 0 || (full && account?.supportsFull != true))
                     .accessibilityIdentifier("workbench.approve")
             }.disabled(busy || task.nonce?.isEmpty != false)
         }.padding(16).background(Color.lilac.opacity(0.08))
@@ -709,7 +710,7 @@ struct Workbench: View {
             .alert("在服务器上退出 Codex？", isPresented: $confirmLogout) {
                 Button("退出登录", role: .destructive) { authenticate(.logout) }
                 Button("取消", role: .cancel) {}
-            } message: { _ in Text("任务历史和工作副本会保留。") }
+            } message: { Text("任务历史和工作副本会保留。") }
         }
         .tint(Color.cream).preferredColorScheme(.dark)
         .presentationDetents([.large])
@@ -784,7 +785,7 @@ struct Workbench: View {
             Button("刷新状态") { authenticate(.refresh) }.disabled(busy)
         }
         Section {
-            Toggle("任务完成提醒", isOn: Binding(get: { notify }, set: setAlerts))
+            Toggle("任务完成提醒", isOn: Binding(get: { notify }, set: { setAlerts($0) }))
         } footer: {
             Text("仅当 App 正在检查任务并发现状态变化时发送本地通知。iOS 暂停 App 时无法实时提醒。")
         }
@@ -967,7 +968,13 @@ struct Workbench: View {
 
     private func ask<T: Decodable & Sendable>(_ link: Channel, _ request: [String: Any]) async throws -> T {
         let reply = try await link.studioReply(request, as: T.self)
-        guard hub.channel === link, hub.ready, !hub.locked else { throw CancellationError() }
+        guard hub.channel === link, hub.ready else { throw CancellationError() }
+        if hub.locked {
+            if let op=request["op"] as? String, ["start","steer","resume","approve","stop"].contains(op) {
+                throw StudioError("服务器已收到操作。解锁后请核对会话与历史，避免重复提交。")
+            }
+            throw CancellationError()
+        }
         return reply
     }
 
@@ -978,7 +985,7 @@ struct Workbench: View {
         revision &+= 1
         problem = ""
         Task {
-            defer { busy = false; revision &+= 1 }
+            defer { busy = false; refreshHistory = true; revision &+= 1 }
             do { try await body(link); networkIssue = "" }
             catch is CancellationError { }
             catch { problem = error.localizedDescription }
@@ -1207,9 +1214,10 @@ struct Workbench: View {
                         statusAt = Date().addingTimeInterval(next)
                     }
                 }
-                if current(), account?.ready == true, Date() >= historyAt {
+                if current(), account?.ready == true, refreshHistory || Date() >= historyAt {
                     let reply: HistoryReply = try await ask(link, ["op": "history"])
                     if current() {
+                        refreshHistory = false
                         mergeHistory(reply.tasks)
                         historyAt = Date().addingTimeInterval(anyActive ? 6 : 24)
                     }
@@ -1217,7 +1225,7 @@ struct Workbench: View {
                 if current(), account?.ready == true, visible, panel != .archive, let task = job,
                    !drained || task.live {
                     var packet: [String: Any] = ["op": "poll", "id": task.id, "after": journal.cursor]
-                    if journal.cursor == 0 && account?.upgraded == true { packet["tail"] = true }
+                    if task.state != "approval" && journal.cursor == 0 && account?.upgraded == true { packet["tail"] = true }
                     let reply: Job = try await ask(link, packet)
                     if current() {
                         merge(reply)

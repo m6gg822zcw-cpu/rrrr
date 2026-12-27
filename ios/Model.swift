@@ -143,6 +143,14 @@ actor Channel {
             if !closed && !Task.isCancelled {
                 _ = try? await ssh.run("cd \"$HOME\" && rm -f \(inbox)")
             }
+            if !closed && !Task.isCancelled {
+                if name=="agent", let op=request["op"] as? String, ["start","steer","resume","approve","stop"].contains(op) {
+                    throw Notice("未收到操作回执。服务器可能已执行，请先核对会话与历史，避免重复提交。")
+                }
+                if name=="deploy", let op=request["action"] as? String, !["health","status"].contains(op) {
+                    throw Notice("未收到操作回执。请先刷新部署进度，避免重复提交。")
+                }
+            }
             throw error
         }
         try ensureActive()
@@ -254,6 +262,7 @@ struct WebTarget: Identifiable {
         UserDefaults.standard.set(selected?.uuidString,forKey:"node")
     }
     func pick(_ s: Server?) {
+        guard !locked && !suspended else { return }
         let previous=channel
         generation=UUID();polling=nil;forceNext=false
         selected=s?.id; channel=nil; health=nil; job=nil; ready=false; busy=false; issue=nil
@@ -261,9 +270,12 @@ struct WebTarget: Identifiable {
         Task { await previous?.close() }
     }
     func erase(_ s: Server) async {
+        guard !locked && !suspended else { return }
         servers.removeAll(where:{$0.id==s.id})
         if selected==s.id { pick(servers.first) }
-        persist(); await Vault.shared.remove(s.id)
+        persist()
+        UserDefaults.standard.removeObject(forKey:"yundu.codex.selection." + s.id.uuidString)
+        await Vault.shared.remove(s.id)
         await WebConsole.clear(id:s.id)
     }
     func save(_ s: Server, entry:VaultEntry, link:Channel) async throws {
@@ -277,10 +289,12 @@ struct WebTarget: Identifiable {
         channel=link; ready=true; showEditor=false
     }
     func edit(_ s: Server? = nil) {
+        guard !locked && !suspended else { return }
         editor=s; showList=false
         showEditor=true
     }
     func open(_ n:Int) {
+        guard !locked && !suspended else { return }
         guard let s=active else { edit();return }
         web=WebTarget(server:s,tab:n)
     }
@@ -334,6 +348,12 @@ struct WebTarget: Identifiable {
             let r=try await link.deploy(action,extra:extra)
             guard channel === link else { return }
             forceNext=true; job=r.job; tick = .distantPast
-        } catch { if channel === link { issue=error.localizedDescription } }
+        } catch {
+            if channel === link {
+                forceNext=true
+                tick = .distantPast
+                issue=error.localizedDescription
+            }
+        }
     }
 }

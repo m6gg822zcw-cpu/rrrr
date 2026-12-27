@@ -58,6 +58,9 @@ struct Console:View {
                 }.frame(maxWidth:.infinity,maxHeight:.infinity)
                 BottomBar()
             }
+            .disabled(hub.locked || covered)
+            .allowsHitTesting(!hub.locked && !covered)
+            .accessibilityHidden(hub.locked || covered)
             if hub.locked {
                 ZStack {
                     Aurora()
@@ -81,6 +84,11 @@ struct Console:View {
             if !reduce { try? await Task.sleep(for:.milliseconds(860)) }
             withAnimation(.easeOut(duration:0.25)) { intro=false }
             if hub.locked { await hub.unlock() }
+            #if DEBUG && targetEnvironment(simulator)
+            if ProcessInfo.processInfo.arguments.contains("--check-empty-navigation"), hub.servers.isEmpty {
+                await checkEmptyNavigation()
+            }
+            #endif
         }
         .onChange(of:hub.tab) { _,page in if page==2 { visitedCodex=true } }
         .onChange(of:hub.selected) { _,_ in visitedCodex=false }
@@ -109,6 +117,27 @@ struct Console:View {
             }
         }
     }
+    #if DEBUG && targetEnvironment(simulator)
+    @MainActor private func checkEmptyNavigation() async {
+        guard !hub.locked, hub.servers.isEmpty, let dir=FileManager.default.urls(for:.cachesDirectory,in:.userDomainMask).first else { return }
+        do {
+            for _ in 0..<5 {
+                for screen in [2,4,0] {
+                    hub.tab=screen
+                    try await Task.sleep(for:.milliseconds(210))
+                    guard hub.tab==screen, phase == .active else { return }
+                }
+            }
+            hub.edit()
+            try await Task.sleep(for:.seconds(1))
+            guard hub.showEditor else { return }
+            hub.showEditor=false
+            try await Task.sleep(for:.seconds(1))
+            guard !hub.showEditor, hub.tab==0, hub.servers.isEmpty else { return }
+            try Data("passed".utf8).write(to:dir.appendingPathComponent("navigation-check"),options:.atomic)
+        } catch { return }
+    }
+    #endif
 }
 struct BottomBar:View {
     @EnvironmentObject var hub:Hub
@@ -287,6 +316,7 @@ struct More:View {
                     LineItem(icon:"slider.horizontal.3",title:"连接设置",detail:s.host) { hub.edit(s) }
                     LineItem(icon:"shippingbox",title:"部署、备份与回滚") { hub.showDeploy=true }
                     Toggle(isOn:Binding(get:{hub.lockOn},set:{ value in
+                        guard !hub.locked else { return }
                         if value {
                             if LAContext().canEvaluatePolicy(.deviceOwnerAuthentication,error:nil) { hub.lockOn=true } else { lockError=true }
                         } else { hub.lockOn=false }

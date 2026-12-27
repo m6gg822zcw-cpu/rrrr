@@ -61,6 +61,27 @@ class Deploy(unittest.TestCase):
         (self.site/"edge.conf").write_text("template")
         d.ROOT.mkdir()
 
+    def test_bridge_version_detects_legacy_and_updated_workers(self):
+        with patch.object(d, "LIB", self.base):
+            self.assertEqual(d.installed_version(), "")
+            worker=self.base/"agent.py"
+            worker.write_text("import os")
+            self.assertEqual(d.installed_version(), "4.0")
+            worker.write_bytes((SHIP/"server/agent.py").read_bytes())
+            self.assertEqual(d.installed_version(), "4.1")
+
+    def test_failed_worker_upgrade_restores_previous_program_and_unit(self):
+        worker=self.base/"agent.py"
+        unit=self.base/"service"
+        worker.write_bytes(b"prev")
+        unit.write_bytes(b"old")
+        with patch.object(d, "run", return_value="active"), patch.object(d.time,"sleep"), \
+             patch.object(Path,"is_socket",return_value=True), patch.object(d,"as_worker",return_value='{"ok":false}'):
+            with self.assertRaisesRegex(d.Fault,"已恢复原程序"):
+                d.install_worker(worker,unit,b"new",b"prev",b"old",True)
+        self.assertEqual(worker.read_bytes(),b"prev")
+        self.assertEqual(unit.read_bytes(),b"old")
+
     def test_inbox_consumed_without_secret_output(self):
         for data in (b'{"action":"status","sudoPassword":"SECRET"}', b'{"action":"bogus","k":"SECRET"}', b'SECRET'):
             ident = str(uuid.uuid4()).upper()
