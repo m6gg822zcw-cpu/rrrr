@@ -354,7 +354,7 @@ struct More:View {
                 }
                 Kicker("运行环境")
                 Text("建议使用 Ubuntu 22.04、24.04 或 Debian 12，需 systemd、Python 3.10 及以上、SSH、SFTP 和管理员权限。新站需提前在云防火墙放行 TCP 80 与 HTTPS 端口，默认 8443。请保留 SSH 登录端口。").font(.footnote).foregroundStyle(Color.dusk).lineSpacing(4)
-                Text("云渡 4.1.0   ·   网关 3.2.3").font(.caption).foregroundStyle(Color.cream)
+                Text("云渡 4.1.0   ·   内置网关 3.2.4").font(.caption).foregroundStyle(Color.cream)
             }.frame(maxWidth:740).padding(22)
         }
     }

@@ -1919,3 +1919,77 @@ input:focus-visible,select:focus-visible,textarea:focus-visible{outline:2px soli
 #ydSteps summary { font-size:13px; color:#ffdba9; cursor:pointer }
 #ydHost #ydCommand { width:100%; height:160px; margin-top:8px; padding:10px; font-size:16px; font-family:system-ui,sans-serif; user-select:text; -webkit-user-select:text }
 #ydHost [hidden] { display:none!important }
+
+/* 模型目录和密钥授权 */
+.ydModels{margin-top:15px;border-top:1px solid var(--line)}
+.ydModels .jump{min-height:74px}
+.ydModels .jump .symbol{color:var(--gold);background:linear-gradient(145deg,#574462,#403045)}
+.ydModels .modelList{margin:0 0 2px 1px}
+.ydModels .modelList summary{color:#b7c4e2;font-size:13px}
+.ydModels .modelList p{margin:5px 0}
+.ydModels .tag{flex:none}
+.ydScopeLink{
+  grid-column:1/-1;width:100%;gap:8px;padding:5px 0;min-height:40px;
+  font-size:13px;color:#d7d5ff;justify-content:start
+}
+.ydScopeLink svg{width:16px;height:16px}
+.ydScopeLink span{margin-left:auto;color:var(--gold)}
+.ydSession+.ydSession{border-top:1px solid var(--line)}
+.ydSession .line{padding-bottom:3px}
+.ydSession .chip{flex-shrink:0}
+.keyRow:has(.ydScopeLink){padding-bottom:8px}
+#pop:has(.ydPolicy){max-width:min(94vw,560px);overscroll-behavior:contain}
+#pop:has(.ydPolicy) #panel>.section{border-bottom:1px solid var(--line);margin-bottom:12px;z-index:3}
+.ydPolicy,.ydSubject{min-width:0;overflow-wrap:anywhere}
+.ydSubject{font-size:16px;font-weight:600;color:var(--gold)}
+.ydPolicy .tips{font-size:13px;color:#b7c3e0;margin:5px 0}
+.ydManual summary,.ydPreview summary{cursor:pointer;color:#d8d0fe;font-size:14px;padding:10px 0}
+.ydManual summary{color:var(--gold)}
+.ydManual .secondary{margin-top:8px}
+.ydPolicy input[type=search]{margin:6px 0 0}
+.ydEditRow{padding:9px 0 15px;border-bottom:1px solid var(--line)}
+.ydEditRow small{display:block}
+.ydID,.ydAlias,.ydChoice,.ydSave{display:flex;align-items:center;gap:12px;min-width:0}
+.ydID,.ydSave,.ydUnlisted{justify-content:space-between}
+.ydUnlisted{display:flex;align-items:center;gap:8px}
+.ydUnlisted button{flex-shrink:0;font-size:13px}
+.ydID code,.ydChoice code,.ydPreview code{overflow-wrap:anywhere;word-break:break-word;min-width:0}
+.ydID code{font-size:14px;color:#d8d9f1}
+.ydEnabled{min-height:42px;display:flex;align-items:center;gap:7px;font-size:13px;cursor:pointer;flex-shrink:0;color:var(--soft)}
+.ydEnabled input{
+  flex:none;appearance:none;-webkit-appearance:none;padding:0;margin:0;min-height:0;height:24px;
+  width:42px;border-radius:14px;background:#414a66;border:1px solid #657090;cursor:pointer
+}
+.ydEnabled input::after{
+  content:'';display:block;width:16px;height:16px;border-radius:50%;margin:3px;background:#d7d9e8
+}
+.ydEnabled input:checked{background:#265855;border-color:#4b958e}
+.ydEnabled input:checked::after{transform:translateX(18px);background:#a7fae9}
+.ydEnabled input:checked+span{color:var(--light)}
+.ydAlias{margin:6px 0 0;gap:8px}
+.ydAlias button{flex:none;min-width:42px}
+.ydAlias input[aria-invalid=true]{border-color:var(--bad)}
+.ydRowMsg:not(:empty){margin-top:6px;color:var(--bad)}
+.ydSave{
+  position:sticky;bottom:-22px;z-index:2;background:#1a1f37;border-top:1px solid var(--line);
+  padding:12px 0 15px;margin:12px 0 -12px;box-shadow:0 -8px 12px -4px #1a1f37
+}
+.ydSave span{color:var(--gold);font-size:14px;font-weight:600}
+.ydSave .primary{flex-shrink:0}
+.ydChoice{min-height:48px;padding:10px 0;cursor:pointer}
+.ydChoice+.ydChoice,.ydPreview,.ydPreview .urlBox+.urlBox{border-top:1px solid var(--line)}
+.ydChoice input{
+  appearance:auto;-webkit-appearance:checkbox;flex:none;accent-color:var(--gold);padding:0;min-height:0;
+  width:20px;height:20px;margin:0;cursor:pointer
+}
+.ydChoice>span:nth-child(2){flex:1;min-width:0}
+.ydChoice code{display:block;color:var(--soft);margin-top:2px;font-size:12px}
+.ydChoice .tag{flex-shrink:0;font-size:11px}
+.ydPreview{margin-top:12px}
+.ydPreview .urlBox{padding:5px 0}
+.ydPreview code{font-size:14px}
+@media(max-width:390px){
+  #pop:has(.ydPolicy){padding-left:16px;padding-right:16px}
+  .ydSave .primary{font-size:14px;padding:0 12px}
+  .ydModels .jump>.tag{display:none}
+}

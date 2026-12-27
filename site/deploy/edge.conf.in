@@ -101,7 +101,7 @@ server {
     location = /v1/messages {proxy_pass $console;}
     location = /v1/messages/count_tokens {proxy_pass $console;}
     location = /v1beta/models {proxy_pass $console;}
-    location ~ "^/v1(beta)?/models/[a-zA-Z0-9][a-zA-Z0-9._()-]{0,151}(:(generateContent|streamGenerateContent|countTokens))?$" {
+    location ~ "^/v1(beta)?/models/[a-zA-Z0-9\\x80-\\xff][a-zA-Z0-9._()\\x80-\\xff-]{0,191}(:(generateContent|streamGenerateContent|countTokens))?$" {
         proxy_pass $console;
     }
     location = / {return 302 /nebula/;}

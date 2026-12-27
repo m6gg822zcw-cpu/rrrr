@@ -279,7 +279,7 @@ struct DeployPage:View {
             return op=="install" && fresh ? "将在 \(name) 安装 Docker、配置站点与证书并启动 Codex。请确认云防火墙已放行证书和网页端口。":"将在 \(name) 安装或更新 4.1 工作台服务。已有的 Codex CLI 会复用，站点和账号数据保持不变。运行中的任务可能中断。"
         case "publish":return "将工作副本发布到 \(name)。请先在 Codex 中核对修改内容。服务会短暂中断，发布失败将尝试恢复原代码。"
         case "backup":return "在 \(name) 创建本地备份，包含私有设置和数据库。请确保磁盘空间充足。"
-        case "upgrade":return "使用随 App 提供的 3.2.3 网关源文件更新 \(name)，可能覆盖自定义改动。"
+        case "upgrade":return "使用随 App 提供的 3.2.4 网关源文件更新 \(name)，可能覆盖自定义改动。"
         case "rollback":return "恢复 \(name) 上最近备份的代码并重启。当前改动可能丢失。"
         default:return "即将重启 \(name) 上的云渡，正在进行的请求可能中断。"
         }

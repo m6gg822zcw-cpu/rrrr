@@ -14,6 +14,114 @@ _MODEL = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}(?:\([a-zA-Z0-9_-]{1,20}\)
 KEY_HEADERS = ("authorization", "x-api-key", "x-goog-api-key")
 
 
+
+ALIAS = re.compile(r"[A-Za-z0-9\u4e00-\u9fff][A-Za-z0-9._\u4e00-\u9fff-]{0,63}")
+
+
+def _visible_row(row, real, public):
+    """Return ordinary provider metadata only, never another model or a routing hint."""
+    fields = ("object", "created", "created_at", "type", "inputTokenLimit", "outputTokenLimit",
+              "supportedGenerationMethods", "temperature", "maxTemperature", "topP", "topK",
+              "thinking", "max_input_tokens", "max_tokens", "context_length", "capabilities")
+    result = {k:row[k] for k in fields if k in row}
+    if "id" in row:
+        result["id"] = public
+    if "owned_by" in row:
+        result["owned_by"] = "yundu"
+    for field in ("name","display_name","displayName","baseModelId","base_model_id","model"):
+        if field in row:
+            result[field] = ("models/" if field=="name" and str(row[field]).startswith("models/") else "") + public
+    return result
+
+
+def visible_catalog(data, mapping, detail=None):
+    """Project actual provider rows. Never invent a model missing from upstream."""
+    def identify(row):
+        if not isinstance(row, dict):
+            return None
+        real = row.get("id",row.get("name"))
+        return real.removeprefix("models/") if isinstance(real,str) else None
+
+    if detail is not None:
+        if identify(data) != detail or detail not in mapping:
+            raise ValueError("inconsistent upstream model")
+        return _visible_row(data,detail,mapping[detail])
+    field = "data" if "data" in data else "models"
+    if not isinstance(data.get(field),list):
+        raise ValueError("invalid model catalog")
+    seen, models, ids = set(), [], []
+    for row in data[field]:
+        real = identify(row)
+        if real in mapping and real not in seen:
+            seen.add(real)
+            ids.append(mapping[real])
+            models.append(_visible_row(row,real,ids[-1]))
+    result = {field:models}
+    if "object" in data:
+        result["object"] = "list"
+    if "has_more" in data:
+        result["has_more"] = False
+    for key,index in (("first_id",0),("last_id",-1)):
+        if key in data:
+            result[key] = ids[index] if ids else None
+    if "total" in data:
+        result["total"] = len(models)
+    return result
+
+
+def public_metadata(frame, alias):
+    """Edit only protocol-defined selectors, never text, tool arguments or output schema."""
+    if not alias or not isinstance(frame,dict):
+        return False
+    changed = False
+    for item in (frame,frame.get("message"),frame.get("response")):
+        if isinstance(item, dict):
+            for key in ("model","modelVersion","model_version"):
+                if isinstance(item.get(key),str):
+                    item[key] = alias
+                    changed = True
+    return changed
+
+
+def encode_json(obj):
+    return json.dumps(obj,ensure_ascii=False,separators=(",",":"),allow_nan=False).encode()
+
+
+def model_wire(raw, fields):
+    """Replace only selected model string spans in already decoded, unique-key JSON."""
+    text = raw.decode("utf8")
+    decoder = json.JSONDecoder()
+    ws = re.compile(r"\s*")
+    changes = []
+
+    def visit(start, path, wanted):
+        i = ws.match(text,start+1).end()
+        while wanted and text[i] != "}":
+            key, i = decoder.raw_decode(text,i)
+            i = ws.match(text,i).end()
+            start = ws.match(text,i+1).end()
+            sub = path + (key,)
+            if sub in fields:
+                _, i = decoder.raw_decode(text,start)
+                changes.append((start,i,json.dumps(fields[sub],ensure_ascii=False)))
+                wanted.remove(sub)
+            else:
+                if any(p[:len(sub)]==sub for p in wanted):
+                    visit(start,sub,{p for p in wanted if p[:len(sub)]==sub})
+                    wanted.difference_update({p for p in wanted if p[:len(sub)]==sub})
+                _, i = decoder.raw_decode(text,start)
+            i = ws.match(text,i).end()
+            if text[i]==",":
+                i = ws.match(text,i+1).end()
+    visit(ws.match(text).end(),(),set(fields))
+    if len(changes) != len(fields):
+        raise ValueError("missing selector")
+    for start,end,value in reversed(changes):
+        text = text[:start]+value+text[end:]
+    return text.encode("utf8")
+
+
+
 def routes(endpoint):
     items = [Route(p, endpoint, methods=["POST"]) for p in (
         "/v1/responses", "/v1/responses/compact", "/v1/responses/input_tokens",
@@ -45,7 +153,7 @@ def protocol(request):
 def target(request, problem):
     path = request.scope["path"]
     model = request.path_params.get("model")
-    if model is not None and not _MODEL.fullmatch(model):
+    if model is not None and not (_MODEL.fullmatch(model) or ALIAS.fullmatch(model)):
         raise problem("route", 400)
     if request.method == "HEAD":
         raise problem("route", 400)
@@ -392,7 +500,8 @@ class Delivery:
 class StreamCheck:
     """Bounded framing for Studio SSE lines and Gemini REST JSON arrays."""
     FRAME_LIMIT = 8 * 1024 * 1024
-    def __init__(self, kind, sse=True, delivery=None):
+    def __init__(self, kind, sse=True, delivery=None, alias=None):
+        self.alias = alias
         self.delivery = delivery
         self.kind = kind
         self.sse = sse
@@ -490,7 +599,10 @@ class StreamCheck:
                                     raise ValueError("upstream error")
                                 emitted = True
                                 state = "after"
-                                yield bytes(pending)
+                                if public_metadata(frame,self.alias):
+                                    yield bytes(pending[:offset]) + encode_json(frame)
+                                else:
+                                    yield bytes(pending)
                                 pending.clear()
                                 del frame
                     elif ch in b" \t\r\n":
@@ -580,6 +692,11 @@ class StreamCheck:
                 prefix = b"event: error\n" if self.kind == ANTH else (
                     b"event: response.failed\n" if self.kind == RESP else b"")
                 return prefix + self._error(b"data: ", False)
+            # Event framing and the generated text are independent of the public model ID.
+            if public_metadata(frame,self.alias):
+                data = encode_json(frame)
+                metadata = [line.rstrip(b"\r") for line in fields if not line.startswith(b"data:")]
+                return b"\n".join(metadata + [b"data: " + data]) + b"\n\n"
             # The Chat endpoint carries data-only events. Retain JSON tokens,
             # normalise CRLF and ensure exactly one space after data: for Tavo.
             if self.kind == CHAT:

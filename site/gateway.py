@@ -1,4 +1,4 @@
-"""云渡 3.2.3 • authenticated console and account-bound native API routes."""
+"""云渡 3.2.4 • authenticated console and account-bound native API routes."""
 
 import asyncio
 import hmac
@@ -19,7 +19,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, StreamingResponse
 from starlette.routing import Route
 
-from dispatch import GateError
+from dispatch import GateError, model_id
 from account_routes import Policy, PENDING
 from egress import Control, OPS as EGRESS_OPS, ProxyError
 from monitor import inspect_usage
@@ -50,6 +50,11 @@ STREAM_IDLE_S = _seconds("YUNDU_IDLE_S", 90, 30, 300)
 FIRST_TEXT_S = _seconds("YUNDU_FIRST_TEXT_S", 180, 30, 600)
 
 EXPLAIN = {
+    "model_forbidden": "此密钥不能调用该模型，请刷新模型列表后选择。",
+    "model_config": "请检查模型 ID、公开名称和授权范围。",
+    "model_conflict": "模型名称重复或与其他模型 ID 冲突。",
+    "model_missing": "密钥已移除，请刷新后再试。",
+    "model_stale": "模型设置已更新，请刷新后再试。",
     "upstream_headers_timeout": "等待上游响应头超时。请查看请求透视中的排队、出口和上游耗时。",
     "stream_idle_timeout": "上游长时间没有有效数据，流式传输已停止。已收到的回复可能不完整。",
     "first_text_timeout": "上游长时间没有返回正文。请在请求透视检查事件数和模型设置。",
@@ -603,9 +608,9 @@ def profile(row, key):
             {
                 m
                 for m in models
-                if isinstance(m, str) and re.fullmatch(r"gemini-[a-z0-9.-]{1,80}", m)
+                if model_id(m)
             }
-        )[:100],
+        )[:256],
         syncing=trans if trans in TRANSITIONS else "",
         catalog_error=bool(row.get("catalog_error")),
         temporary=bool(row.get("device_bound_session")),
@@ -658,6 +663,74 @@ def tasks_projection(rows, key=None):
     return sorted(
         recent, key=lambda r: (r["state"] == "running", r["at"]), reverse=True
     )[:6]
+
+
+
+def model_route(grant, path_id, target, obj, raw):
+    """Check every protocol selector before dispatch. A blank key allowlist denies all."""
+    if grant.open:
+        return target,raw,None,None
+    real = alias = None
+    changed = {}
+
+    def check(value, field):
+        nonlocal real, alias
+        if not isinstance(value,str):
+            raise Problem("invalid_model",422)
+        name = value.removeprefix("models/")
+        upstream = grant.route(name)
+        if real is not None and upstream != real:
+            raise Problem("model_forbidden",403)
+        real = upstream
+        if name != upstream:
+            alias = name
+        if field:
+            translated = ("models/" if path_id and value.startswith("models/") else "") + upstream
+            if translated != value:
+                changed[field] = translated
+            return translated
+
+    if path_id is not None:
+        check(path_id,None)
+        target = target.replace("/models/"+path_id,"/models/"+real,1)
+
+    if obj is not None:
+        if path_id is None:
+            if "model" not in obj:
+                raise Problem("invalid_model",422)
+            obj["model"] = check(obj["model"],("model",))
+        else:
+            # Gemini countTokens can carry a second selector inside generateContentRequest.
+            def gem_fields(container, prefix):
+                for k, val in container.items():
+                    if native._key(k) == "model":
+                        container[k] = check(val,prefix+(k,))
+                    elif native._key(k) == "generatecontentrequest":
+                        if prefix or not isinstance(val,dict):
+                            raise Problem("invalid_model",422)
+                        gem_fields(val,(k,))
+            gem_fields(obj,())
+    if changed:
+        try:
+            raw = native.model_wire(raw, changed)
+        except (ValueError, UnicodeError, IndexError, RecursionError):
+            raise Problem("invalid_json",400) from None
+        if len(raw) > MAX_BYTES:
+            raise Problem("too_large",413)
+    return target,raw,real,alias
+
+
+async def controlled_body(response, limit):
+    content = bytearray()
+    async for part in response.aiter_bytes():
+        if len(content) + len(part) > limit:
+            raise Problem("format")
+        content.extend(part)
+    try:
+        return decode(content)
+    except (ValueError, UnicodeError, RecursionError):
+        raise Problem("format") from None
+
 
 
 def make_app(secret, origin, state, transport=None, network_key=None, control=None):
@@ -799,7 +872,8 @@ def make_app(secret, origin, state, transport=None, network_key=None, control=No
                 return out({"ok": True})
             if r.method == "POST" and "op" in r.path_params:
                 op = r.path_params["op"]
-                _, payload = await read_input(r, 4096)
+                room = 192*1024 if op in {"model_catalog","model_access","key_create"} else 4096
+                _, payload = await read_input(r, room)
 
                 if op in EGRESS_OPS:
                     if control is None:
@@ -1024,14 +1098,19 @@ def make_app(secret, origin, state, transport=None, network_key=None, control=No
                 raise GateError("memory_protection", 503)
 
         try:
+            grant = q.model_grant(sid)
+            raw, obj = await read_input(r, MAX_BYTES) if generation else (None, None)
+            path_id = r.path_params.get("model")
+            if grant.open and path_id is not None and not native._MODEL.fullmatch(path_id):
+                raise Problem("route",400)
+            target, adjusted, actual, alias = model_route(grant,path_id,target,obj,raw)
             if generation:
-                raw, obj = await read_input(r, MAX_BYTES)
                 if native_mode:
-                    adjusted, correction = raw, ""
+                    correction = ""
                     try:
                         if kind == native.CHAT and target == "/v1/chat/completions":
                             obj, adjusted, correction = native.prepare_chat_stream(
-                                obj, raw, r.headers.getlist("accept"), MAX_BYTES)
+                                obj, adjusted, r.headers.getlist("accept"), MAX_BYTES)
                         code, note, wire = native.prepare(kind, r.scope["path"], obj, adjusted, MAX_BYTES)
                         if correction and not code:
                             note = native.CHAT + " · " + correction
@@ -1039,8 +1118,10 @@ def make_app(secret, origin, state, transport=None, network_key=None, control=No
                         code, note, wire = "unsupported_parameter", str(exc), None
                     report = native.diagnostic(kind, r.scope["path"], obj)
                 else:
-                    code, note, wire = chat_request(obj, raw, tavo)
+                    code, note, wire = chat_request(obj, adjusted, tavo)
                     report = obj
+                if alias and not code:
+                    note = (note + " · 已映射公开模型名").strip()
                 delivery.requested = report.get("stream") is True
                 logid = ops.logs.begin(report, ref, len(raw), parameter_note=note)
                 if code:
@@ -1058,6 +1139,7 @@ def make_app(secret, origin, state, transport=None, network_key=None, control=No
                 if load() != bound or epoch != q.epoch:
                     raise GateError("binding_changed")
                 q.check(token, ref)
+                q.check_grant(sid, grant)
                 ids = r.headers.getlist("idempotency-key")
                 if len(ids) > 1 or (ids and not ids[0]):
                     raise GateError("invalid_idempotency", 400)
@@ -1074,6 +1156,7 @@ def make_app(secret, origin, state, transport=None, network_key=None, control=No
             if load() != bound or epoch != q.epoch:
                 raise GateError("binding_changed")
             q.check(token, ref)
+            q.check_grant(sid, grant)
             headers = {
                 **native.auth_headers(kind, secret, r),
                 "x-aistudio-account": bound["email"],
@@ -1130,6 +1213,28 @@ def make_app(secret, origin, state, transport=None, network_key=None, control=No
                 "array" if kind == native.GEM and target.endswith(":streamGenerateContent") else "json")
             if delivery.format == "json":
                 delivery.stage_at("body")
+            if not generation:
+                # Hold only a bounded catalog, never let the unfiltered upstream reply through.
+                if mime != "application/json":
+                    raise Problem("format")
+                body = await controlled_body(response,4*1024*1024)
+                q.check(token, ref)
+                q.check_grant(sid, grant)
+                if load() != bound or q.epoch != epoch:
+                    raise GateError("binding_changed")
+                if not grant.open:
+                    body = native.visible_catalog(body,grant.expose,actual)
+                reply = out(body)
+                await release(200,"ok")
+                return reply
+            if alias and delivery.format == "json":
+                body = await controlled_body(response,32*1024*1024)
+                native.public_metadata(body,alias)
+                reply = out(body)
+                if logid:
+                    reply.headers["x-yundu-trace"] = logid
+                await release(200,"ok")
+                return reply
         except BaseException as exc:
             if isinstance(exc, (GateError, Problem)):
                 status, reason = exc.status, exc.code
@@ -1153,7 +1258,7 @@ def make_app(secret, origin, state, transport=None, network_key=None, control=No
 
         async def stream():
             if delivery.format in ("sse","array"):
-                check = native.StreamCheck(kind, mime == "text/event-stream", delivery)
+                check = native.StreamCheck(kind, mime == "text/event-stream", delivery,alias)
                 try:
                     packets = check.chunks(response)
                     if check.sse:

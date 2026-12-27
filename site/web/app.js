@@ -482,8 +482,181 @@ function ledger() {
 }
 function catalog(account) {
   const models = account?.model_ids || [];
-  return models.length ? `<details class="modelList"><summary>可选文本模型 · ${models.length}</summary><p class="tips">轻点复制模型 ID，实际支持以接口返回为准。</p>${models.map(m=>button('model:'+esc(m),m, 'copy','link')).join('')}</details>` : '';
+  return models.length ? `<details class="modelList"><summary>上游模型 · ${models.length}</summary><p class="tips">此处显示原始 ID。客户端使用的名称和授权范围请查看「密钥」。</p>${models.map(m=>button('model:'+esc(m),m, 'copy','link')).join('')}</details>` : '';
 }
+
+// Only stable upstream IDs are persisted in a Key's permissions. Keep the
+// dialog's catalog and revision together even if a background refresh finishes.
+const upstreamID = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}(?:\([a-zA-Z0-9_-]{1,20}\))?$/;
+const publicModelID = /^[a-zA-Z0-9\u4e00-\u9fff][a-zA-Z0-9._\u4e00-\u9fff-]{0,63}$/;
+const secretPrefix = /^(sk-|ghp_|github_pat_)/i;
+const modelLimit = 256;
+function modelRows(extra = []) {
+  const saved = data.model_policy?.models || [], current = new Set(active()?.model_ids || []);
+  const rows = new Map(saved.map(m => [m.id, m]));
+  return [...new Set([...current, ...rows.keys(), ...extra])].map(id => ({
+    id, alias:'', enabled: !saved.length, ...rows.get(id), synced:current.has(id),
+  }));
+}
+function modelShelf(account) {
+  if (!data.model_policy) return catalog(account);
+  const configured = !!data.model_policy.models.length;
+  const rows = modelRows().filter(m=>m.enabled && m.synced);
+  const note = configured ? '仅开放指定模型，新模型默认关闭' : '跟随上游，自动开放新模型';
+  return `<div class="ydModels">
+    ${jump('modelCatalog','token','模型管理',note,pill(configured?'已自定义':'跟随上游',configured?'good':''))}
+    <details class="modelList"><summary>客户端模型 ID · ${rows.length} 个已同步</summary>
+      <p class="tips">轻点复制客户端使用的名称。每个 Key 可在下方单独设置模型权限。</p>
+      ${rows.map(m=>button('model:'+esc(m.alias || m.id),m.alias || m.id,'copy','link')).join('')}
+      ${rows.length ? '' : '<small>请核对绑定账号、模型同步状态与开放范围。</small>'}
+    </details></div>`;
+}
+function firstModelName() {
+  const model = modelRows().find(m=>m.synced && m.enabled);
+  return model && (model.alias || model.id);
+}
+function modelLimitLink(act,subject) {
+  if (!data.model_policy) return '';
+  const ids = data.model_policy.limits[subject];
+  const text = !ids ? '跟随全局' : ids.length ? '指定 '+ids.length+' 个' : '禁止调用';
+  return `<button data-do="${esc(act)}" class="ydScopeLink">${ico('token')}模型权限<span>${text}</span>${ico('right')}</button>`;
+}
+function showModelPreview(names,hint) {
+  const box=pop.querySelector('.ydPreview');
+  box.querySelector('summary').textContent='客户端预览 · '+names.length+' 个已同步';
+  if (box.open) box.querySelector('div').innerHTML = names.map(name=>
+    `<div class="urlBox"><code>${esc(name)}</code>${button('apiCopy','复制','copy','chip')}</div>`).join('') ||
+    `<small>${esc(hint)}</small>`;
+}
+function editModelRow(m) {
+  return `<div class="ydEditRow" data-id="${esc(m.id)}" data-synced="${m.synced}">
+    <div class="ydID"><code>${esc(m.id)}</code>
+      <label class="ydEnabled"><input type="checkbox" role="switch" ${m.enabled?'checked':''} aria-label="开放 ${esc(m.id)}"><span></span></label></div>
+    ${m.synced?'':`<div class="ydUnlisted"><small>当前账号尚未同步此模型</small>${button('modelRemove','移出目录',null,'redlink')}</div>`}
+    <div class="ydAlias"><input type="text" maxlength="64" autocomplete="off" autocapitalize="none" spellcheck="false"
+      placeholder="客户端名称，留空用原名" aria-label="${esc(m.id)} 的客户端名称" value="${esc(m.alias)}">
+      ${button('modelOriginal','原名',null,'link')}</div>
+    <small class="ydRowMsg" role="status"></small>
+  </div>`;
+}
+function openModelCatalog() {
+  const policy = data.model_policy;
+  modal('模型管理',`<div class="ydPolicy" id="ydCatalog" data-revision="${esc(policy.revision)}">
+    <p>开启后，客户端能看到并调用该模型。改名后请刷新模型列表，原 ID 将不再接受调用。</p>
+    <p class="tips">名称最多 64 字，支持中文、英文、数字、点、下划线和短横线。首字用汉字、字母或数字。</p>
+    <details class="ydManual"><summary>手动添加上游模型</summary>
+      <div class="ydAlias"><input id="ydUpstream" placeholder="上游原始 ID" aria-label="上游原始 ID" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="150">
+      ${button('modelAdd','添加',null,'chip')}</div>
+    </details>
+    <input type="search" id="ydFindModel" autocomplete="off" placeholder="搜索原 ID 或客户端名称" aria-label="搜索模型">
+    <div id="ydModelRows">${modelRows().map(editModelRow).join('')}</div>
+    <small id="ydNoRows">暂无匹配的模型，可手动添加上游 ID。</small>
+    <details class="ydPreview"><summary></summary><div></div></details>
+    <p class="tips">保存后只开放勾选的模型。今后新增的模型默认关闭，各 Key 仍受各自的权限限制。</p>
+    ${policy.models.length ? `<details class="ydManual"><summary>恢复跟随上游</summary><p class="tips">清除所有改名和全局开关，现有和新增模型将按上游原名开放。各 Key 的限制仍保留。</p>${button('modelReset','确认恢复跟随上游',null,'secondary wide')}</details>` : ''}
+    <div class="ydSave"><span id="ydCount"></span>${button('modelSave','保存目录','check','primary')}</div>
+  </div>`);
+  reviewCatalog();
+}
+function reviewCatalog() {
+  const elements = [...pop.querySelectorAll('.ydEditRow')];
+  const query = $('#ydFindModel').value.toLowerCase().trim();
+  const raw = new Map(), names = new Map();
+  const rows = elements.map((row,i) => {
+    const id = row.dataset.id, alias = row.querySelector('input[type=text]').value.trim();
+    const enabled = row.querySelector('input[type=checkbox]').checked;
+    raw.set(id.toLowerCase(),i);
+    const name = (alias || id).toLowerCase();
+    names.set(name,1+(names.get(name)||0));
+    return {id,alias:alias===id?'':alias,enabled};
+  });
+  let invalid = null;
+  rows.forEach(({id,alias,enabled},i)=>{
+    const row = elements[i], input = row.querySelector('input[type=text]');
+    const name = (alias || id).toLowerCase();
+    let error = '';
+    if (alias && (!publicModelID.test(alias) || secretPrefix.test(alias))) error = '请检查名称格式，不能使用密钥前缀。';
+    else if (names.get(name)>1 || (raw.has(name) && raw.get(name)!==i)) error = '此名称与其他模型的名称或原 ID 重复。';
+    if (input.getAttribute('aria-invalid')!==String(!!error)) input.setAttribute('aria-invalid',String(!!error));
+    if (error && !invalid) invalid = input;
+    const msg = row.querySelector('.ydRowMsg'), state = row.querySelector('.ydEnabled span');
+    if (msg.textContent!==error) msg.textContent = error;
+    const label = enabled ? '开放' : '关闭';
+    if (state.textContent!==label) state.textContent = label;
+    const hidden = !!query && !id.toLowerCase().includes(query) && !name.includes(query) && document.activeElement!==input;
+    if (row.hidden!==hidden) row.hidden = hidden;
+  });
+  $('#ydNoRows').hidden = elements.some(row=>!row.hidden);
+  $('#ydCount').textContent = '已开放 '+rows.filter(m=>m.enabled).length+' / '+rows.length;
+  const visible = rows.filter((m,i)=>m.enabled && elements[i].dataset.synced==='true');
+  showModelPreview(invalid?[]:visible.map(m=>m.alias || m.id),invalid?'请先修正模型名称。':'暂时没有已同步并开放的模型。');
+  return {rows,invalid};
+}
+function addModelRow() {
+  const field = $('#ydUpstream'), id = field.value.trim();
+  if (!upstreamID.test(id) || secretPrefix.test(id)) throw Error('model_source');
+  if (pop.querySelectorAll('.ydEditRow').length>=modelLimit) throw Error('model_limit');
+  if ([...pop.querySelectorAll('.ydEditRow')].some(el=>el.dataset.id.toLowerCase()===id.toLowerCase())) throw Error('model_exists');
+  $('#ydFindModel').value = '';
+  $('#ydModelRows').insertAdjacentHTML('afterbegin',editModelRow({id,alias:'',enabled:true,synced:false}));
+  field.value='';
+  $('#result').textContent='';
+  reviewCatalog();
+  $('#ydModelRows input[type=text]').focus();
+}
+function scopeEditor(subject = '') {
+  const policy = data.model_policy;
+  if (!policy) return '';
+  const allowed = policy.limits[subject];
+  const mode = !allowed ? 'all' : allowed.length ? 'some' : 'none';
+  const rows = modelRows(allowed || []);
+  const options = [['all','跟随全局开放范围'],['some','仅限指定模型'],['none','不开放任何模型']];
+  return `<div class="ydPolicy" id="ydScope" data-subject="${esc(subject)}" data-revision="${esc(policy.revision)}">
+    ${select('ydScopeMode','模型权限',options,mode)}
+    <div id="ydScopePick">
+      <p class="tips">权限绑定原 ID，改名不会丢失授权。全局关闭的模型需重新开放后才能使用。</p>
+      <div class="ydChoices">${rows.map(m=>`<label class="ydChoice" data-enabled="${m.enabled}" data-synced="${m.synced}">
+        <input type="checkbox" value="${esc(m.id)}" ${allowed?.includes(m.id)?'checked':''}>
+        <span><strong>${esc(m.alias || m.id)}</strong>${m.alias ? `<code>${esc(m.id)}</code>` : ''}</span>
+        ${!m.enabled ? pill('全局关闭') : !m.synced ? pill('未同步','warn') : ''}
+      </label>`).join('') || empty('请先同步账号模型或在模型管理中添加上游 ID。')}</div>
+    </div>
+    <details class="ydPreview" ${subject ? 'open' : ''}><summary></summary><div></div></details>
+  </div>`;
+}
+function reviewScope() {
+  const mode = $('#ydScopeMode').value;
+  $('#ydScopePick').hidden = mode!=='some';
+  const items = [...pop.querySelectorAll('.ydChoice')];
+  const picked = items.filter(el=>mode==='all' || (mode==='some' && el.querySelector('input').checked));
+  const shown = picked.filter(el=>el.dataset.enabled==='true' && el.dataset.synced==='true');
+  showModelPreview(shown.map(el=>el.querySelector('strong').textContent),
+    mode==='none'?'此 Key 不会返回模型，也不能调用模型。':'当前没有已同步且符合范围的模型。');
+  return mode==='all' ? null : picked.map(el=>el.querySelector('input').value);
+}
+function openScope(subject, title, status='') {
+  modal('模型权限',`<div class="ydSubject">${esc(title)}</div>
+    ${status?`<small class="warn">${esc(status)}</small>`:''}
+    ${scopeEditor(subject)}
+    ${button('modelAccessSave','保存权限','check','primary wide')}`);
+  reviewScope();
+}
+function readScope() {
+  const allowed=reviewScope();
+  if ($('#ydScopeMode').value==='some' && !allowed.length) throw Error('model_select');
+  if (allowed && allowed.length>modelLimit) throw Error('model_select_limit');
+  return {allowed,revision:Number($('#ydScope').dataset.revision)};
+}
+pop.addEventListener('input',e=>{
+  if (e.target.closest('#ydCatalog')) reviewCatalog();
+  if (e.target.closest('#ydScope')) reviewScope();
+});
+pop.addEventListener('toggle',e=>{
+  if (e.target.open && e.target.matches('.ydPreview')) {
+    if (e.target.closest('#ydCatalog')) reviewCatalog();
+    if (e.target.closest('#ydScope')) reviewScope();
+  }
+},true);
 function apiKeyRow(k) {
   const expired = !!k.expires && k.expires*1000<=Date.now();
   const state = expired ? '已过期' : k.enabled ? '启用中' : '已停用';
@@ -495,11 +668,13 @@ function apiKeyRow(k) {
     <div class="keyDates"><span>${esc(date)}</span><small>${k.last_used ? '最近使用 '+longDate(k.last_used) : '尚未使用'}</small></div>
     <div class="keyCount"><span>${count(k.success)} 成功</span><small>${count(k.failed)} 失败</small></div>
     <div class="inlineTools">${toggle}${button('keyRevoke:'+k.id,'撤销',null,'redlink')}</div>
+    ${modelLimitLink('modelKey:'+k.id,'key:'+k.id)}
   </article>`;
 }
 function protocolGuide() {
   const base = url.slice(0, -3);
-  const model = active()?.model_ids?.find(m=>/^gemini-[a-z0-9.-]{1,80}$/.test(m));
+  const name = firstModelName();
+  const model = name && encodeURIComponent(name);
   const apiLine = (label,value) => `<strong>${esc(label)}</strong><div class="urlBox"><code>${esc(value)}</code>${button('apiCopy','复制','copy','chip')}</div>`;
   const group = (name, hint, body, open='') => `<details class="yd-protocol" ${open}><summary>${esc(name)}</summary><p>${esc(hint)}</p>${body}</details>`;
   modal('原生多协议接入', `<p>先在「账号」选择线路并完成授权，再到「密钥」绑定转发账号、创建 Key。每次仅使用当前绑定账号。</p>
@@ -510,8 +685,9 @@ function protocolGuide() {
       apiLine('站点地址',base)+apiLine('Messages',url+'/messages'))}
     ${group('Gemini · GenerateContent','用 x-goog-api-key 请求头传递云渡 Key。若客户端自动拼接 /v1beta，请只填站点地址。',
       apiLine('站点地址',base)+apiLine('基础地址',base+'/v1beta')+
-      (model ? apiLine('生成 · 第一个可用模型',base+'/v1beta/models/'+model+':generateContent')+
-       apiLine('流式 · 第一个可用模型',base+'/v1beta/models/'+model+':streamGenerateContent?alt=sse') :
+      (model ? '<p>下方示例使用全局开放的第一个模型，请确认当前 Key 已获授权。</p>'+
+       apiLine('生成 · '+name,base+'/v1beta/models/'+model+':generateContent')+
+       apiLine('流式 · '+name,base+'/v1beta/models/'+model+':streamGenerateContent?alt=sse') :
       '<p>绑定就绪的账号并同步模型后可复制完整调用地址。</p>'))}
     <p class="tips">各协议共用云渡 Key。请勿将 Key 写入网址。单次请求含内联媒体合计不超过 2 MiB，每次生成一份回复。支持客户端函数，不支持外链文件、托管工具或后台任务。</p>`);
 }
@@ -526,7 +702,7 @@ function access() {
     <div class="routeLine"><div><b>${esc(p ? liveName(p) : data.binding?'账号待检查':'待绑定账号')}</b><small>${!data.running ? '服务已停止' : data.online ? '服务在线' : '服务准备中'} · ${data.chat_mode === 'native' ? '多协议透传' : 'OpenAI 兼容'}</small></div>
     <div class="inlineTools">${next}${data.binding ? button('unbind','解绑',null,'redlink') : ''}</div></div>
     ${data.chat_mode === 'native' ? button('guide','多协议接入地址','link','secondary wide') : ''}
-    ${catalog(p)}
+    ${modelShelf(p)}
   </div>
   <div class="card keyShelf">${section('我的密钥',button('keyNew','创建 Key','key'))}
    ${keys.length ? keys.map(apiKeyRow).join('') : `<div class="keyEmpty">${ico('key')}<b>还没有密钥</b><p>点击「创建 Key」，选择名称和有效期。</p></div>`}
@@ -534,19 +710,22 @@ function access() {
   </div>
  <div class="card stack">${section('固定账号的会话 Key', pill(data.queue.sessions.length + ' 个专用 Key'))}
  <p>给一段长对话签发单独的 Key。若主账号发生变化，旧 Key 会拒绝转发，避免历史记录跟随到其他账号。</p>
- ${data.queue.sessions.map((s) => item('key', s.name, s.ref === data.binding ? '当前绑定可用' : '已锁定', button('revoke:' + s.id, '撤销', null, 'chip'))).join('')}
+ ${data.queue.sessions.map(s=>`<div class="ydSession">${item('key',s.name,s.ref===data.binding?'当前绑定可用':'已锁定',button('revoke:'+esc(s.id),'撤销',null,'chip'))}${modelLimitLink('modelSession:'+s.id,'session:'+s.id)}</div>`).join('')}
  ${button('issue', '新建会话 Key', 'add', 'secondary wide')}</div>
   <div class="card list">
     ${jump('guide','info','接入 Tavo 或其他客户端','复制基础地址和 Key，查看模型与请求格式')}
     ${jump('tab3','flow','任务调度','查看转发状态和等待队列')}
+    ${data.model_policy ? jump('modelMaster','token','旧版密钥的模型权限','设置旧版接入密钥可以查看和调用的模型') : ''}
     ${jump('legacy','shield','旧版接入密钥',data.legacy_enabled ? '仍可使用，迁移客户端后建议关闭' : '已关闭，内部服务不受影响',pill(data.legacy_enabled?'兼容中':'已关闭',data.legacy_enabled?'warn':''))}
   </div>`;
 }
 function keyNew() {
   modal('创建 API Key', `${field('keyName','密钥名称','',24,'例如　Tavo 手机端')}
     ${select('keyDays','有效期',[[7,'7 天'],[30,'30 天'],[90,'90 天'],[365,'365 天'],[0,'长期有效']],30)}
+    ${scopeEditor()}
     <p>${SAMPLE?'演示仅生成无效示例。':'完整 Key 只显示一次，请立即保存。'}${!data.binding?'可先创建，绑定账号后才能调用。':'使用当前绑定，不能登录管理页面。'}</p>
     ${button('keyIssue','生成 Key','key','primary wide')}`);
+  if ($('#ydScope')) reviewScope();
 }
 function confirmAction(title, message, action, label, danger=true) {
   modal(title, `<p>${esc(message)}</p>${button(action,label,null,(danger?'danger':'primary')+' wide')}${button('close','取消',null,'secondary wide')}`);
@@ -776,7 +955,7 @@ function openDuckWizard() {
 
 function my() {
   return (
-    heading('我的', '云渡 V3.2.3　·　私人控制台') + egressLink() +
+    heading('我的', '云渡 V3.2.4　·　私人控制台') + egressLink() +
     `<div class="card list">${jump('tab8', 'key', '密钥与接入', data.binding ? '已指定 ' + liveName(active()) : '当前未绑定')}
  ${jump('tab7', 'eye', '请求透视', data.traces.length + ' 条结构记录')}
  ${jump('tab6', 'chart', '用量统计', '过去 24 小时的请求与耗时')}
@@ -787,7 +966,7 @@ function my() {
  ${jump('replayDawn','play','重播启动动画','星海渡舟')}
  ${jump('privacy', 'shield', '数据与隐私', '采样范围、存储和清除')}
  ${jump('logout', 'me', '退出管理员', '不影响已保存的 Google 账号和绑定')}</div>
- <p class="tips">生成服务版本　${esc(data.version || '未报告')}<br>云渡服务　${esc(data.release || "未报告")}<br>控制台　3.2.3</p>`
+ <p class="tips">生成服务版本　${esc(data.version || '未报告')}<br>云渡服务　${esc(data.release || "未报告")}<br>控制台　3.2.4</p>`
   );
 }
 function alerts() {
@@ -861,6 +1040,8 @@ const why = {
   duplicate: '重复提交已拦截',
   pending: '处理中',
   invalid_model: '模型标识不受支持',
+  model_forbidden: '此密钥未获授权或模型已改名，请刷新模型列表。',
+  model_stale: '模型权限已更新，请刷新模型列表后重试。',
   memory_protection: '内存保护',
   queue_full: '队列已满',
 };
@@ -1062,7 +1243,7 @@ function traceItems() {
 }
 function tracePage() {
   return (
-    heading('请求透视', (data.chat_mode === 'native' ? '原生多协议已启用 · 3.2.3' : data.chat_mode === 'tavo' ? 'Tavo 兼容已启用 · R3' : data.chat_mode === 'strict' ? '严格模式 · R3' : '当前网关未报告兼容模式') + '。保留最近 120 条请求结构。正文、密钥和回复不会写入透视记录。') +
+    heading('请求透视', (data.chat_mode === 'native' ? '原生多协议已启用 · 3.2.4' : data.chat_mode === 'tavo' ? 'Tavo 兼容已启用 · R3' : data.chat_mode === 'strict' ? '严格模式 · R3' : '当前网关未报告兼容模式') + '。保留最近 120 条请求结构。正文、密钥和回复不会写入透视记录。') +
     `<div class="card inspectIntro"><div class="row"><b>${ico('eye')} 结构自检</b>${pill('离线运行', 'good')}</div><p>用一段 Tavo 请求检查系统指令、助手预填和停止词。内容只在当前页面分析。</p><div class="flex">${button('example', '看注入示例', 'wave', 'secondary')}${button('analyze', '检查 JSON', 'eye')}</div></div>
  <div class="card list">${jump('streamTest','wave','流式自测','看 5 段测试数据能否逐段到达浏览器')}</div>
  <div class="filters">${[
@@ -1230,8 +1411,12 @@ function localReport(obj) {
     if (stop_count) predictions.add('停止词可能使闭合标签和后续内容缺失。');
   }
   if (!a.length) flags.add('缺少消息');
-  if (typeof obj.model !== 'string' || !/^gemini-[a-z0-9.-]{1,80}$/.test(obj.model))
+  const model = typeof obj.model==='string' ? obj.model.replace(/^models\//,'') : '';
+  if (data.model_policy?.models.length) {
+    if (!data.model_policy.models.some(m=>m.enabled && (m.alias || m.id)===model)) flags.add('模型未开放或已改名');
+  } else if (!(data.chat_mode==='native'?upstreamID:/^gemini-[a-z0-9.-]{1,80}$/).test(model)) {
     flags.add('模型标识不受支持');
+  }
   if ('stream' in obj && typeof obj.stream !== 'boolean') flags.add('流式参数格式异常');
   if ('n' in obj && obj.n !== 1) flags.add('仅支持单个候选');
   if ('max_tokens' in obj && 'max_completion_tokens' in obj) flags.add(data.chat_mode === 'native' ? '两种上限将交给上游处理' : data.chat_mode === 'tavo' ? '优先使用 max_completion_tokens' : '重复设置输出上限');
@@ -1399,7 +1584,7 @@ function render(forceEgress = false) {
       <div>${section('创建密钥')}<p>在「密钥」选择转发账号，创建 Key 并复制接入地址，即可配置客户端。</p></div>
       <div>${section('随时访问')}<p>手机和电脑打开同一地址。iPhone 可用 Safari 的分享菜单添加到主屏幕。</p></div>
     </div>`;
-    $('#updated').textContent = '云渡 3.2.3 · 私人控制台';
+    $('#updated').textContent = '云渡 3.2.4 · 私人控制台';
     return;
   }
   if (tab === 1 && $('#accountList') && document.activeElement === $('#search')) {
@@ -1421,8 +1606,8 @@ function render(forceEgress = false) {
     });
   }
   $('#updated').textContent = SAMPLE
-    ? '云渡 3.2.3 · 演示数据 · 不连接真实服务'
-    : `${time(updated)} 已同步 · ${usage?.ok ? '用量 ' + time(ledgerAt) : '用量暂不可用'} · 云渡 3.2.3`;
+    ? '云渡 3.2.4 · 演示数据 · 不连接真实服务'
+    : `${time(updated)} 已同步 · ${usage?.ok ? '用量 ' + time(ledgerAt) : '用量暂不可用'} · 云渡 3.2.4`;
 }
 function modal(title, body) {
   stopProbe();
@@ -1488,7 +1673,7 @@ async function launch() {
         state: 'ready',
         tier: 'Pro',
         active: 0,
-        models: 8,
+        models: 2, model_ids:['gemini-demo-pro','gemini-demo-flash'],
         selectable: true,
       });
     data.tasks = [{ kind: 'login', state: 'done', at: new Date().toISOString() }];
@@ -1542,7 +1727,7 @@ async function request(path, body, ctrl = new AbortController()) {
       signal: ctrl.signal,
     });
     if (!response.ok) {
-      const codes = ['key_expired','too_many_keys','key_fields','login_pending','busy','view_unavailable','memory_protection','bound'];
+      const codes = ['key_expired','too_many_keys','key_fields','login_pending','busy','view_unavailable','memory_protection','bound','model_conflict','model_config','model_stale','model_missing'];
       let reason;
       if (response.status !== 401) {
         try { reason = (await response.json())?.error?.code; } catch {}
@@ -1572,6 +1757,7 @@ function wipe() {
 async function syncNow(force = false, forceEgress = false) {
   if (SAMPLE) {
     data = SAMPLE;
+    data.model_policy ??= {revision:0,models:[],limits:{}};
     usage = data.usage;
     updated = ledgerAt = Date.now();
     network('演示数据', 'warn');
@@ -1606,6 +1792,13 @@ async function syncNow(force = false, forceEgress = false) {
     network('已连接');
   } catch (e) {
     if (id !== sequence) return;
+    // A transient poll failure should leave unsaved edits in the dialog. Auth
+    // failures still close the editor, and writes check the original revision.
+    if (data && pop.open && pop.querySelector('.ydPolicy') &&
+        (e.name==='TypeError' || e.name==='AbortError' || /^(408|429|5\d\d)$/.test(e.message))) {
+      network('同步延迟','warn');
+      return;
+    }
     wipe();
     locked = e.message === '401';
     err = locked ? '' : e.message==='version' ? '网关尚未升级至云渡 3.2，请检查部署。' : '暂时无法读取上游状态，请检查服务、HTTPS 地址和版本。';
@@ -1638,12 +1831,25 @@ function mockAction(name, o) {
     net = data.net,
     r = net.profiles.find((a) => a.id === o.id);
   switch (name) {
+    case 'model_catalog':
+      data.model_policy.models=o.models;
+      data.model_policy.revision++;
+      break;
+    case 'model_access':
+      if (o.allowed===null) delete data.model_policy.limits[o.subject];
+      else data.model_policy.limits[o.subject]=o.allowed;
+      data.model_policy.revision++;
+      break;
     case 'key_create': {
       const at=Math.floor(Date.now()/1000), id='mock'+Date.now();
       data.keys.unshift({id,name:o.name,last4:'DEMO',at,expires:o.days ? at+o.days*86400 : 0,enabled:true,last_used:0,success:0,failed:0});
+      if (o.allowed) {
+        data.model_policy.limits['key:'+id]=o.allowed;
+        data.model_policy.revision++;
+      }
       return {token:'DEMO-仅供演示-无法调用-DEMO',id};
     }
-    case 'key_revoke': data.keys = data.keys.filter(k=>k.id!==o.id); break;
+    case 'key_revoke': data.keys = data.keys.filter(k=>k.id!==o.id); delete data.model_policy.limits['key:'+o.id]; break;
     case 'key_toggle': data.keys.find(k=>k.id===o.id).enabled=o.enabled; break;
     case 'key_legacy': data.legacy_enabled=o.enabled; break;
     case 'service_start': data.running=data.online=true; break;
@@ -1681,6 +1887,7 @@ function mockAction(name, o) {
       return { token: '演示环境 · 不生成真实密钥' };
     case 'revoke':
       q.sessions = q.sessions.filter((x) => x.id !== o.id);
+      delete data.model_policy.limits['session:'+o.id];
       break;
     case 'monitor':
       net.enabled = o.enabled;
@@ -1882,10 +2089,67 @@ document.addEventListener('click', async (e) => {
           protocolGuide();
           break;
         }
-        modal('接入客户端', `<ol class="steps"><li>添加并绑定账号<small>到「账号」完成授权、启动服务，回到此页选择就绪的账号。</small></li><li>创建 Key<small>为每个客户端单独创建，复制并妥善保存。</small></li><li>配置 Tavo<small>选择 OpenAI 兼容接口，填入下面的基础地址和刚创建的 Key，拉取模型后选择 Gemini 文本模型。</small></li></ol>
+        modal('接入客户端', `<ol class="steps"><li>添加并绑定账号<small>到「账号」完成授权、启动服务，回到此页选择就绪的账号。</small></li><li>创建 Key<small>为每个客户端单独创建，复制并妥善保存。</small></li><li>配置 Tavo<small>选择 OpenAI 兼容接口，填入下面的基础地址和刚创建的 Key，拉取模型后选择该 Key 已授权的模型。</small></li></ol>
         <code class="key">${esc(url)}</code>${button('copy','复制基础地址','copy','secondary wide')}
         <p class="tips">${data.chat_mode === 'tavo' ? 'Tavo 兼容已启用 · R3。支持文本、流式、停止词、助手预填和客户端函数。部分扩展参数会被忽略，处理结果见「我的 → 请求透视」。' : '按严格格式发送纯文本。可选一条开头的 system，随后 user 与 assistant 交替，末条为 user。关闭额外参数。'}</p>`);
         break;
+      case 'modelCatalog':
+        openModelCatalog();
+        break;
+      case 'modelAdd':
+        addModelRow();
+        break;
+      case 'modelRemove':
+        b.closest('.ydEditRow').remove();
+        reviewCatalog();
+        break;
+      case 'modelOriginal': {
+        const field = b.closest('.ydEditRow').querySelector('input[type=text]');
+        field.value='';
+        field.focus();
+        reviewCatalog();
+        break;
+      }
+      case 'modelReset':
+      case 'modelSave': {
+        const reset = act==='modelReset';
+        const revision = Number($('#ydCatalog').dataset.revision);
+        const {rows,invalid} = reviewCatalog();
+        if (!reset && invalid) {
+          $('#ydFindModel').value='';
+          reviewCatalog();
+          invalid.focus();
+          invalid.scrollIntoView({block:'center'});
+          break;
+        }
+        if (!reset && !rows.length) throw Error('model_empty');
+        if (!reset && rows.length>modelLimit) throw Error('model_limit');
+        if (!reset && $('#ydUpstream').value.trim()) throw Error('model_unadded');
+        await change('model_catalog',{revision,models:reset?[]:rows},
+          reset?'已恢复原名，请刷新客户端模型列表':'目录已保存，请在客户端刷新模型列表');
+        break;
+      }
+      case 'modelKey': {
+        const entry = data.keys.find(k=>k.id===arg);
+        if (!entry) throw Error('model_missing');
+        const inactive = !entry.enabled || (entry.expires && entry.expires*1000<=Date.now());
+        openScope('key:'+arg,entry.name+' · ••••'+entry.last4,inactive?'此 Key 已停用或过期，下面仅预览权限。':'');
+        break;
+      }
+      case 'modelSession': {
+        const entry = data.queue.sessions.find(k=>k.id===arg);
+        if (!entry) throw Error('model_missing');
+        openScope('session:'+arg,'会话 Key · '+entry.name,entry.ref===data.binding?'':'当前绑定账号与此会话不符，仅预览权限。');
+        break;
+      }
+      case 'modelMaster':
+        openScope('master','旧版接入密钥',data.legacy_enabled?'':'旧版接入已关闭，仅预览权限。');
+        break;
+      case 'modelAccessSave': {
+        const subject=$('#ydScope').dataset.subject;
+        await change('model_access',{subject,...readScope()},'模型权限已保存，请刷新客户端模型列表');
+        break;
+      }
       case 'keyNew':
         keyNew();
         break;
@@ -1893,7 +2157,8 @@ document.addEventListener('click', async (e) => {
         const input=$('#keyName');
         const name=input.value.trim(), days=Number($('#keyDays').value);
         if (!/^[\p{L}\p{N} .·（）()_-]{1,24}$/u.test(name)) throw Error('name');
-        const r=await op('key_create',{name,days});
+        const scope=$('#ydScope') ? readScope() : null;
+        const r=await op('key_create',{name,days,...(scope && scope.allowed!==null ? scope : {})});
         if (!data || document.hidden || !pop.open || input!==$('#keyName')) {
           if (data) { await syncNow(); toast('Key 已创建。若未保存请撤销并重新创建。'); }
           return;
@@ -2196,7 +2461,7 @@ document.addEventListener('click', async (e) => {
         );
         break;
       case 'fill':
-        $('#payload').value = JSON.stringify(fixture, null, 2);
+        $('#payload').value = JSON.stringify({...fixture,model:firstModelName() || fixture.model}, null, 2);
         break;
       case 'runAnalyze': {
         let report;
@@ -2216,6 +2481,17 @@ document.addEventListener('click', async (e) => {
         name: '请用中英文、数字或简单符号填写名称。',
         shape: '请提供有效的 JSON 对象，且包含 messages 数组。',
         protected: '内存处于保护状态，请先释放资源。',
+        model_select:'请选择至少一个模型，或选择「不开放任何模型」。',
+        model_select_limit:'每个 Key 最多可指定 256 个模型。',
+        model_limit:'目录最多保存 256 个模型，请移出不再使用的未同步模型。',
+        model_empty:'请先添加上游模型 ID，或同步绑定账号。',
+        model_source:'请填写有效的上游模型 ID，不要输入网址或密钥。',
+        model_unadded:'输入的上游 ID 还未添加，请点「添加」或清空再保存。',
+        model_exists:'这个上游 ID 已在目录中，可直接搜索编辑。',
+        model_config:'请核对模型 ID、客户端名称和授权范围。',
+        model_conflict:'名称与其他模型冲突，请检查重复的名称或原 ID。',
+        model_stale:'模型配置已更新。请关闭此窗口，刷新后再编辑。',
+        model_missing:'对应的模型或密钥已变化，请刷新后重新选择。',
         key_fields:'请核对密钥名称与有效期。',
         key_expired:'密钥已到期，请创建新 Key。',
         too_many_keys:'最多保留 100 个 Key，请先撤销不再使用的密钥。',

@@ -485,8 +485,8 @@ def unpack(blob,where,expected):
             target.parent.mkdir(mode=0o755,parents=True,exist_ok=True)
             atomic(target,tf.extractfile(item).read(),0o644)
     require(APP | {"manage.py","deploy/edge.conf.in","compose.yaml","Dockerfile",".dockerignore","requirements.txt"}<=seen,
-            "缺少完整 3.2.3 站点源码")
-    require(b'release="3.2.3"' in read_at(where,"operations.py"),"站点版本不匹配")
+            "缺少完整 3.2.4 站点源码")
+    require(b'release="3.2.4"' in read_at(where,"operations.py"),"站点版本不匹配")
     for p in where.rglob("*"):
         if p.is_dir():
             p.chmod(0o755)
@@ -775,7 +775,7 @@ def process(q,folder):
                         atomic(store(site)/"official.json",encode(existing))
             msg="工作台已就绪，已保留原站及数据" if site else "独立工作台已就绪"
     else:
-        require(site,"未定位到 3.2.3 站点，请先确认安装目录")
+        require(site,"未定位到云渡站点，请先确认安装目录")
         if action=="backup":
             report(25,"备份当前代码、配置与数据库")
             snapshot(site)

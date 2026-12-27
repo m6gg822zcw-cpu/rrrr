@@ -161,7 +161,8 @@ class Console:
 
     def panel(self):
         return dict(
-            release="3.2.3",
+            release="3.2.4",
+            model_policy=self.queue.model_policy(),
             keys=self.queue.keys(),
             legacy_enabled=self.queue.legacy_enabled(),
             metrics=self.stats,
@@ -176,7 +177,13 @@ class Console:
         # No arbitrary URLs, session contents or account credentials accepted.
         if op == "alerts":
             return {"count": self.health.ack(o.get("id"))}
+        if op in ("model_catalog", "model_access"):
+            return self.queue.save_models(op, o)
         if op == "key_create":
+            if set(o) == {"name", "days", "allowed", "revision"}:
+                if type(o["revision"]) is not int:
+                    raise GateError("model_config", 400)
+                return self.queue.create_key(**o)
             if set(o) != {"name", "days"}:
                 raise GateError("key_fields", 400)
             return self.queue.create_key(o["name"], o["days"])
